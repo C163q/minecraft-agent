@@ -1,6 +1,6 @@
 # Minecraft Agent
 
-让 LLM 根据 Minecraft Java Edition 的游戏画面、玩家状态和准星目标操作键盘和鼠标。Fabric Mod 在游戏中执行输入并采样，Rust MCP 通过本机 Unix 套接字把结果返回给 Codex 等 MCP 客户端。
+让大语言模型（LLM）根据 Minecraft Java Edition 的游戏画面、玩家状态和准星目标操作键盘和鼠标。Fabric Mod 在游戏中执行输入并采样，Rust 服务通过本机 Unix 套接字连接 Mod，再用模型上下文协议（MCP）把结果返回给 Codex 等客户端。
 
 ## 使用前提
 
@@ -49,20 +49,12 @@ printf 'MINECRAFT_AGENT_SOCKET=%s\n' "$socket_path"
 
 | 工具 | 用途 |
 | --- | --- |
-| `input_script` | 从文本或 UTF-8 文件逐拍执行输入。每次最多执行 `max_ticks` 拍（默认 600），[到上限可续跑](docs/input-script/pause.md#限制单次调用的拍数)。可在方块挖掉、玩家离地或界面打开时暂停；返回命中的监听及其现场数据，默认附截图。[事件参考](docs/input-script/events.md) |
-| `inspect_input` | 查看保持的键、鼠标移动、监听和待执行队列，消耗零拍。 |
-| `inspect_game` | 查询玩家坐标、朝向、双手物品、生命、饥饿、氧气及原版准星目标。默认只返回数据，传 `{"include_screenshot":true}` 同时取得该帧截图。 |
-| `cursor_hint` | 在截图的指定坐标标点；第一人称截图还可给出瞄准所需的转角。 |
+| [input_script](docs/input-script/README.md) | 从文本或文件逐拍执行键鼠输入，默认返回停止画面。可用[事件监听](docs/input-script/events.md)在挖掉方块、离地或打开界面时暂停，也可[限制单次执行拍数](docs/input-script/pause.md#限制单次调用的拍数)。 |
+| [inspect_input](docs/input-script/inspect.md) | 查看仍按住的键和按钮、未完成的鼠标移动、监听和剩余输入。长队列可分页或导出。 |
+| [inspect_game](docs/inspect-game.md) | 读取玩家坐标、朝向、双手物品、生命、饥饿、氧气和准星目标。传 `{"include_screenshot":true}` 可同时取得该帧截图。 |
+| [cursor_hint](docs/input-script/cursor-hint.md) | 在截图的指定位置标点。第一人称截图还可给出瞄准该点所需的转角。 |
 
-例如让模型调用 `inspect_game({})` 查看面前的牛是否被草挡住。命中草时，`target` 包含方块 ID、坐标和命中面；命中牛时会给出 `minecraft:cow` 和实体 ID。查询保持游戏当前的运行或暂停状态。[游戏状态字段](docs/inspect-game.md)
-
-模型通过菜单进入单人存档或保存退出时，`input_script` 会返回切换状态、实际界面和旧输入的清理结果。进入存档后，模型从新世界的暂停帧继续操作。[进出存档的返回结果](docs/input-script/pause.md#进入存档与保存退出)
-
-脚本可按事件数据和变量计算输入，用 `Print` 返回日志，用顶层 `RETURN` 返回 JSON 值。[变量、表达式与输出](docs/input-script/values.md)
-
-用 `IF / ELIF / ELSE` 选择动作，用 `WHILE` 或 `FOR … IN` 重复输入；循环可以在暂停后继续。[条件、循环与比较](docs/input-script/control-flow.md)
-
-编写脚本时按需查阅[脚本语法参考](docs/input-script/README.md)。手动配置 MCP、调整鼠标限速和实机验证见[开发文档](docs/development/keyboard-bridge.md)。
+例如，牛被高草遮挡时，可以先用 `inspect_game` 确认准星命中的是高草还是牛，再决定怎样转向和点击。需要编写带函数、变量或循环的脚本时，从[脚本语法索引](docs/input-script/README.md)按主题查阅。手动连接与鼠标限速见[连接配置](docs/development/keyboard-bridge.md#配置套接字与鼠标限速)。
 
 ## 许可证
 

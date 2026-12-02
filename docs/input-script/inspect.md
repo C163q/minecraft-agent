@@ -27,7 +27,7 @@ END
 }
 ```
 
-- `world` 为 `paused` 表示脚本暂停了世界，`unpaused` 表示世界仍在运行，`not_needed` 表示未进入世界或游戏已因原版界面等原因暂停。
+- `world` 与[游戏状态查询](../inspect-game.md)使用相同的暂停状态。
 - `held.keys` 和 `held.buttons` 只列出脚本当前按住的键和按钮。`temporary` 由下一拍的输入决定是否继续；`persistent` 持续到显式释放。上例中再提交 `MousePress(left)` 会接手为 `persistent`，直接提交 `Wait(1)` 则会松开。没有移动时单独执行 `WaitMouseMove()` 占零拍，左键依然是 `temporary`。如果之前已经显式按住左键，则上例结束时仍为 `persistent`。
 - `moves` 按启动顺序列出每项未完成的移动。`remaining_px` 为换算后剩余的有符号 X、Y 位移。`requested_speed_px_per_tick` 是限速前的请求速度，直线移动使用单个数值，分轴移动使用带 `x`、`y` 的速度大小对象。各项会独立保留，即使本拍的实际合位移为零。
 - `max_speed_px_per_tick` 是游戏端最近接受的脚本使用的合速度上限，新世界在首次提交前为 50。下一次提交时使用提交方的 MCP 配置。
@@ -47,7 +47,7 @@ END
 
 文件相对路径以 MCP 工作目录为基准，使用已存在的父目录和新的文件名。游标属于当前 MCP 进程，保留最近 8 个需要翻页的快照；旧游标失效时可重新从第一页查询。导出的等待指令采用标准写法（例如 `Wait(0005)` 记为 `Wait(5)`），已经开始的长等待以 `remaining_ticks` 表示尚未执行的长度。`pause_reason` 描述停在什么位置，在正常运行时为 null。
 
-## 事件来源
+## 调用栈和监听来源
 
 涉及[函数调用](functions.md)的条目和监听来源带 `call_stack`。每层的 `id` 区分不同次调用，`name` 是函数名，`line` 是调用点所在的脚本行。尚未进入的函数只显示调用点。
 

@@ -30,7 +30,7 @@ END
 | 工具参数 `script` 中的内联文本 | MCP 进程的工作目录 |
 | 用 `path` 提交的文件或被导入的文件 | 写下该行的文件所在目录 |
 
-两种来源均可使用绝对路径。上例中的 `walk.mcinput` 如果再写 `IMPORT "common.mcinput"`，读到的是 `lib/common.mcinput`。通过符号链接导入时，嵌套路径从真实文件所在目录解析。Agent 在另一条 shell 命令里执行 `cd` 只影响那条 shell 命令。现有 `ScreenShot` 输出路径仍按[脚本结构与时间](timing.md)中的规则解析。
+两种来源均可使用绝对路径。上例中的 `walk.mcinput` 如果再写 `IMPORT "common.mcinput"`，读到的是 `lib/common.mcinput`。通过符号链接导入时，嵌套路径从真实文件所在目录解析。Agent 在另一条 shell 命令里执行 `cd` 只影响那条 shell 命令。`ScreenShot` 的[输出路径](timing.md#显式保存截图)从 MCP 工作目录解析。
 
 ## 重名、入口与暂停
 

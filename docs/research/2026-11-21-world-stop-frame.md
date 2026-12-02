@@ -1,6 +1,6 @@
 # END 停止帧中的玩家红心和实体位置
 
-2026-11-21，在 Minecraft Java Edition 26.3、Fabric Loader 0.20.1、OpenJDK 27.0.1.1 的独立单人世界验证[END 返回条件](../development/README.md#end-的返回条件)在生存模式中的表现。
+2026-11-21，在 Minecraft Java Edition 26.3、Fabric Loader 0.20.1、OpenJDK 27.0.1.1 的独立单人世界验证[END 返回条件](../development/keyboard-bridge.md#一次停止如何返回)在生存模式中的表现。
 
 ## 实验条件
 

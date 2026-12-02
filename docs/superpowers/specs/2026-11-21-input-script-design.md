@@ -1,6 +1,6 @@
 # input_script 的时间与键盘输入
 
-本阶段已确定普通输入块的逐拍时间模型、行首等待、临时按住与显式按住的交接，以及脚本文本和文件两种来源。用户与 LLM 查阅[脚本语法参考](../../input-script/README.md)；Rust 接入方式见[开发文档](../../development/README.md#rust-脚本库)。
+本阶段已确定普通输入块的逐拍时间模型、行首等待、临时按住与显式按住的交接，以及脚本文本和文件两种来源。用户与 LLM 查阅[脚本语法参考](../../input-script/README.md)；Rust 接入方式见[开发文档](../../development/README.md#从脚本到游戏输入)。
 
 ## 设计依据
 

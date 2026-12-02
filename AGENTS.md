@@ -5,7 +5,6 @@
 ## 阅读入口
 
 - 从[文档入口与职责](docs/README.md)查找任务资料。编写仓库文档时遵循[文档编写与维护规范](docs/documentation.md)。
-- Codex 环境遵循 [Codex 环境约定](docs/ai/codex.md)，使用子代理时另读其中链接的模型选择约定。Cursor 环境参见 [Cursor 模型选择](docs/ai/cursor-model-selection.md)。
 - 开发与验证从[开发文档](docs/development/README.md)进入。本机路径和工具链记录在工作区的 `docs/local.md`。
 
 编写输入脚本时按需查阅[脚本语法参考](docs/input-script/README.md)。若参考文档不在当前上下文，先在项目中查找；找不到时请用户提供。
