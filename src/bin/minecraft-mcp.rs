@@ -24,12 +24,16 @@ const DEFAULT_MAX_TICKS: i64 = 600;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn receive(reader: &mut impl BufRead) -> Result<Value> {
+fn read_game_line(reader: &mut impl BufRead) -> Result<String> {
     let mut line = String::new();
     if reader.read_line(&mut line)? == 0 {
         return Err("game disconnected; check game state before submitting again".into());
     }
-    let reply: Value = serde_json::from_str(&line)?;
+    Ok(line)
+}
+
+fn receive(reader: &mut impl BufRead) -> Result<Value> {
+    let reply: Value = serde_json::from_str(&read_game_line(reader)?)?;
     if let Some(message) = reply["error"].as_str() {
         return Err(message.to_owned().into());
     }
@@ -97,6 +101,18 @@ fn run_location(run: &KeyRun) -> String {
 
 fn check_game_support(program: &DispatchProgram, hello: &Value) -> Result<bool> {
     let runs = program_runs(program);
+    if (hello["input_async"] != true || hello["pause_queue"] != true)
+        && let Some(run) = runs.clone().find(|run| {
+            matches!(run.control, Some(FunctionControl::AsyncCall(_)))
+                || run
+                    .handler
+                    .as_ref()
+                    .is_some_and(|(event, _)| event == "Resolved")
+        })
+    {
+        let location = run_location(run);
+        return Err(format!("{location}: asynchronous input requires an updated Fabric mod with input_async and pause_queue").into());
+    }
     if (hello["input_control_flow"] != true || hello["pause_queue"] != true)
         && let Some(run) = runs
             .clone()
@@ -243,6 +259,10 @@ fn encode_runs(runs: Vec<KeyRun>, queue_supported: bool) -> Result<Vec<Value>> {
             }
             match r.control {
                 Some(FunctionControl::Call(name)) => run["call"] = json!(name),
+                Some(FunctionControl::AsyncCall(name)) => {
+                    run["call"] = json!(name);
+                    run["async"] = json!(true);
+                }
                 Some(FunctionControl::Return) => run["return"] = json!(true),
                 None => (),
             }
@@ -369,8 +389,9 @@ fn play(args: &Value, call: &Mutex<Call>) -> Result<Value> {
     }
     serde_json::to_writer(reader.get_mut(), &request)?;
     reader.get_mut().write_all(b"\n")?;
-    let reply = receive(&mut reader).map_err(|error| locate_key_error(&script, error))?;
-    stop_result(&reply, include_screenshot)
+    let line = read_game_line(&mut reader)?;
+    stop_result_from_line(&line, include_screenshot)
+        .map_err(|error| locate_key_error(&script, error))
 }
 
 // The mod validates every key before queue.submit. The existing wire error
@@ -386,15 +407,30 @@ fn locate_key_error(script: &Script, error: Box<dyn Error>) -> Box<dyn Error> {
     error
 }
 
-fn stop_result(reply: &Value, include_screenshot: bool) -> Result<Value> {
-    let ticks = reply["ticks"]
-        .as_u64()
-        .ok_or("missing or invalid stop tick count")?;
-    let world = reply["world"]
-        .as_str()
-        .ok_or("missing or invalid stop world state")?;
-    let mut status = json!({"ticks":ticks, "world":world});
-    for field in [
+fn stop_result_from_line(line: &str, include_screenshot: bool) -> Result<Value> {
+    use serde_json::value::{RawValue, to_raw_value};
+
+    // Script values in completion events may contain numbers outside the range of f64.
+    let reply: BTreeMap<&str, &RawValue> = serde_json::from_str(line)?;
+    if let Some(error) = reply.get("error") {
+        return Err(serde_json::from_str::<String>(error.get())?.into());
+    }
+    let field = |name: &str| reply.get(name).map(|v| v.get());
+    let ticks: u64 = serde_json::from_str(field("ticks").ok_or("missing stop tick count")?)?;
+    let world: String = serde_json::from_str(field("world").ok_or("missing stop world state")?)?;
+    let mut status = json!({"ticks":ticks,"world":world});
+    let image = if include_screenshot && !reply.contains_key("capture_error") {
+        let data: String = serde_json::from_str(field("png").ok_or("missing stop image")?)?;
+        let camera = serde_json::from_str(field("camera").unwrap_or("null"))?;
+        Some(hints::image_content(&data, &camera, &mut status)?)
+    } else {
+        None
+    };
+    let mut fields = BTreeMap::new();
+    for (key, value) in status.as_object().expect("stop status is an object") {
+        fields.insert(key.as_str(), to_raw_value(value)?);
+    }
+    for key in [
         "pause_reason",
         "pause_listeners",
         "events",
@@ -405,33 +441,19 @@ fn stop_result(reply: &Value, include_screenshot: bool) -> Result<Value> {
         "script_error",
         "capture_error",
     ] {
-        if let Some(value) = reply.get(field) {
-            status[field] = value.clone();
+        if let Some(raw) = reply.get(key) {
+            fields.insert(key, (*raw).to_owned());
         }
     }
-    let image = if include_screenshot && reply.get("capture_error").is_none() {
-        let data = reply["png"].as_str().ok_or("missing stop image")?;
-        Some(hints::image_content(data, &reply["camera"], &mut status)?)
-    } else {
-        None
-    };
-    let text = if let Some(value) = reply.get("return_value_json") {
-        use serde_json::value::{RawValue, to_raw_value};
-        let value: &RawValue =
-            serde_json::from_str(value.as_str().ok_or("invalid serialized return value")?)?;
-        let mut fields = BTreeMap::new();
-        for (key, field) in status.as_object().expect("stop status is an object") {
-            fields.insert(key.as_str(), to_raw_value(field)?);
-        }
-        fields.insert("return_value", value.to_owned());
-        serde_json::to_string(&fields)?
-    } else {
-        status.to_string()
-    };
+    if let Some(raw) = field("return_value_json") {
+        let encoded: String = serde_json::from_str(raw)?;
+        fields.insert("return_value", RawValue::from_string(encoded)?);
+    }
+    let text = serde_json::to_string(&fields)?;
     let mut content = vec![json!({"type":"text","text":text})];
     content.extend(image);
     let mut result = json!({"content":content});
-    if reply.get("script_error").is_some() || reply.get("capture_error").is_some() {
+    if reply.contains_key("script_error") || reply.contains_key("capture_error") {
         result["isError"] = json!(true);
     }
     Ok(result)
@@ -551,6 +573,10 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn stop_result(reply: &Value, include_screenshot: bool) -> Result<Value> {
+        stop_result_from_line(&reply.to_string(), include_screenshot)
+    }
+
     #[test]
     fn lists_inspect_game_as_a_read_only_tool_with_optional_screenshot() {
         let response = respond(&json!({"id":1,"method":"tools/list"}));
@@ -611,6 +637,18 @@ mod tests {
         );
         std::fs::remove_file(&library).unwrap();
         std::fs::remove_dir(&temp).unwrap();
+    }
+
+    #[test]
+    fn resolved_event_value_keeps_exact_script_numbers() {
+        let line = r#"{"world":"paused","ticks":1,"events":[{"event":"Resolved","id":"a","value":{"n":36893488147419103231,"large":1e450}}]}"#;
+        let result = stop_result_from_line(line, false).unwrap();
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#""value":{"n":36893488147419103231,"large":1e450}"#)
+        );
     }
 
     #[test]
@@ -871,11 +909,12 @@ mod tests {
         for (body, line, missing) in [
             ("ON(Death)\nBEGIN\nEND", 3, "ON(Death)"),
             ("ON(Hurt)\nBEGIN\nMouse(left)\nEND", 5, "keyboard input"),
+            ("AsyncCall($unused)", 3, "input_async"),
         ] {
             let script =
                 Script::parse(&format!("FUNCTION $unused\nBEGIN\n{body}\nEND\nBEGIN\nEND"))
                     .unwrap();
-            let hello = json!({"pause_queue":true,"input_events":true,"input_functions":true});
+            let hello = json!({"pause_queue":true,"input_events":true,"input_functions":true,"input_values":true});
             let error =
                 encode_program(script.compile(Default::default()), &hello, 50.).unwrap_err();
             assert!(
@@ -884,6 +923,108 @@ mod tests {
             );
             assert!(error.to_string().contains(missing), "{error}");
         }
+    }
+
+    #[test]
+    fn async_calls_and_completion_listeners_encode_at_zero_ticks() {
+        let script = Script::parse(concat!(
+            "FUNCTION $step($key)\nBEGIN\nKey($key)\nEND\n",
+            "BEGIN\nLET $job = AsyncCall($step, \"w\")\n",
+            "LET $jobs = [$job]\nSET $jobs[0] = AsyncCall($step, \"a\")\n",
+            "AsyncCall($step, \"s\")\n",
+            "ON(Resolved($jobs[0], $job))\nBEGIN\nRETURN $job.value\nEND\n",
+            "ON(Resolved($job))\nBEGIN\nPAUSE\nEND\nEND"
+        ))
+        .unwrap();
+        let mut hello = json!({
+            "pause_queue":true,"input_functions":true,"input_values":true,"input_events":true
+        });
+        let encode = |hello: &Value| encode_program(script.compile(Default::default()), hello, 50.);
+        let error = encode(&hello).unwrap_err().to_string();
+        assert!(
+            error.contains("line 6") && error.contains("input_async"),
+            "{error}"
+        );
+        hello["input_async"] = json!(true);
+        let error = encode(&hello).unwrap_err().to_string();
+        assert!(error.contains("ON(Resolved)"), "{error}");
+        hello["event_names"] = json!(["Hurt", "Resolved"]);
+        let request = encode(&hello).unwrap();
+        let runs = request["runs"].as_array().unwrap();
+        for index in [0, 2, 3] {
+            assert_eq!(runs[index]["ticks"], "0");
+            assert_eq!(runs[index]["call"], "step");
+            assert_eq!(runs[index]["async"], true);
+        }
+        assert_eq!(
+            runs[0]["v"],
+            json!({"op":"let","target":["var","job"],"args":[["lit","w"]]})
+        );
+        assert_eq!(
+            runs[2]["v"],
+            json!({"op":"set","target":["index",["var","jobs"],["num","0"]],"args":[["lit","a"]]})
+        );
+        assert_eq!(runs[3]["v"], json!({"args":[["lit","s"]]}));
+        assert_eq!(runs[4]["event"], "Resolved");
+        assert_eq!(runs[4]["ticks"], "0");
+        assert_eq!(
+            runs[4]["v"],
+            json!({"bind":"job","expr":["index",["var","jobs"],["num","0"]]})
+        );
+        assert_eq!(
+            runs[4]["body"][0]["v"],
+            json!({"expr":["field",["var","job"],"value"]})
+        );
+        assert_eq!(runs[5]["v"], json!({"expr":["var","job"]}));
+        assert_eq!(runs[5]["body"][0]["pause"], true);
+    }
+
+    #[test]
+    fn completion_listening_requires_async_support_without_a_start() {
+        let script = Script::parse("BEGIN\nON(Resolved(\"id\"))\nBEGIN\nEND\nEND").unwrap();
+        let hello = json!({
+            "pause_queue":true,"input_values":true,"input_events":true,"event_names":["Resolved"]
+        });
+        let error = encode_program(script.compile(Default::default()), &hello, 50.)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("line 2") && error.contains("input_async"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn imported_demo_async_call_is_checked_without_dispatching_it() {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp =
+            std::env::temp_dir().join(format!("mc-async-wire-{}-{timestamp}", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+        let library = temp.join("demo.mcinput");
+        std::fs::write(&library, "BEGIN\nAsyncCall($noop)\nEND").unwrap();
+        let source = ScriptSource::Inline(concat!(
+            "IMPORT \"demo.mcinput\"\nFUNCTION $noop\nBEGIN\nEND\n",
+            "BEGIN\nKey(w)\nEND"
+        ));
+        let script = source.load(&temp).unwrap();
+        let path = library.canonicalize().unwrap().display().to_string();
+        std::fs::remove_dir_all(&temp).unwrap();
+
+        let mut hello = json!({"pause_queue":true,"input_functions":true,"input_values":true});
+        let encode = |hello: &Value| encode_program(script.compile(Default::default()), hello, 50.);
+        let error = encode(&hello).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("{path}: line 2:")), "{error}");
+        assert!(error.contains("input_async"), "{error}");
+        hello["input_async"] = json!(true);
+        let request = encode(&hello).unwrap();
+        assert_eq!(request["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(request["runs"][0]["source"], "Key(w)");
+        assert_eq!(request["checks"][0][0]["call"], "noop");
+        assert_eq!(request["checks"][0][0]["async"], true);
+        assert_eq!(request["checks"][0][0]["v"]["args"], json!([]));
     }
 
     #[test]

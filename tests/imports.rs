@@ -384,6 +384,48 @@ fn unused_imports_validate_lexical_references_and_arity() {
 }
 
 #[test]
+fn unused_imports_validate_async_calls_and_completion_listener_bindings() {
+    let files = Sources::new();
+    files.write(
+        "library.input",
+        "FUNCTION $child($key)\nBEGIN\nKey($key)\nEND",
+    );
+    for (line, detail, source) in [
+        (3, "undefined function $missing", "AsyncCall($missing)"),
+        (
+            3,
+            "function $child expects 1 arguments, got 0",
+            "AsyncCall($child)",
+        ),
+        (3, "undeclared variable $key", "AsyncCall($child, $key)"),
+        (
+            3,
+            "undeclared variable $evt",
+            "ON(Resolved($evt, $evt))\nBEGIN\nEND",
+        ),
+        (
+            6,
+            "event variable $evt is read-only",
+            "LET $id = AsyncCall($child, \"w\")\nON(Resolved($id, $evt))\nBEGIN\nSET $evt.value = 1\nEND",
+        ),
+    ] {
+        files.write(
+            "demo.input",
+            &format!("IMPORT \"library.input\"\nBEGIN\n{source}\nEND"),
+        );
+        let error = files
+            .inline("IMPORT \"demo.input\"\nBEGIN\nEND")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("demo.input: line {line}")),
+            "{error}"
+        );
+        assert!(error.contains(detail), "{error}");
+    }
+}
+
+#[test]
 fn imported_value_checks_retain_only_validation_and_original_locations() {
     let files = Sources::new();
     files.write(

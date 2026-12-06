@@ -45,6 +45,8 @@ pub(crate) type Keys = BTreeMap<String, KeyAction>;
 pub enum FunctionControl {
     /// The case-sensitive function name without its leading `$`.
     Call(String),
+    /// Start a separate input sequence for this function.
+    AsyncCall(String),
     Return,
 }
 
@@ -412,6 +414,7 @@ pub(crate) struct Row {
     wait_expression: Option<(String, Expr)>,
     input_actions: Vec<InputAction>,
     event_binding: Option<String>,
+    resolved_id: Option<Expr>,
 }
 
 impl Row {
@@ -427,6 +430,7 @@ impl Row {
             || self.wait_expression.is_some()
             || !self.input_actions.is_empty()
             || self.event_binding.is_some()
+            || self.resolved_id.is_some()
     }
 
     pub(crate) fn has_flow_expression(&self) -> bool {
@@ -437,6 +441,10 @@ impl Row {
                 .wait_expression
                 .as_ref()
                 .is_some_and(|(_, expression)| expression.uses_control_flow())
+            || self
+                .resolved_id
+                .as_ref()
+                .is_some_and(Expr::uses_control_flow)
             || self
                 .input_actions
                 .iter()
@@ -486,7 +494,12 @@ impl Row {
     }
 
     pub(crate) fn event_wire(&self) -> Option<Value> {
-        self.event_binding.as_ref().map(|name| json!({"bind":name}))
+        match (&self.resolved_id, &self.event_binding) {
+            (Some(id), Some(name)) => Some(json!({"expr":id.json(),"bind":name})),
+            (Some(id), None) => Some(json!({"expr":id.json()})),
+            (None, Some(name)) => Some(json!({"bind":name})),
+            (None, None) => None,
+        }
     }
 
     fn parse_assignment(&mut self, declare: bool, code: &str) -> Result<(), String> {
@@ -498,8 +511,8 @@ impl Row {
         if declare && target.json()[0] != "var" {
             return Err("LET must declare a variable name".into());
         }
-        let value = if let Some((name, args)) = expressions::parse_call(body.trim())? {
-            self.control = Some(FunctionControl::Call(name));
+        let value = if let Some((control, args)) = expressions::parse_call(body.trim())? {
+            self.control = Some(control);
             Assignment::Call(args)
         } else {
             Assignment::Value(expressions::parse(body.trim())?)
@@ -518,14 +531,14 @@ impl Row {
             wait: u64::from(code.is_empty()),
             ..Self::default()
         };
-        if code.starts_with('$') {
-            let (name, args) = expressions::parse_call(code)
+        if code.starts_with('$') || code.starts_with("AsyncCall(") {
+            let (control, args) = expressions::parse_call(code)
                 .map_err(|message| format!("invalid function call {code:?}: {message}"))?
                 .ok_or_else(|| format!("expected a function call, got {code:?}"))?;
-            if !args.is_empty() {
+            if !args.is_empty() || matches!(control, FunctionControl::AsyncCall(_)) {
                 row.statement = Some(ValueStatement::Call(args));
             }
-            row.control = Some(FunctionControl::Call(name));
+            row.control = Some(control);
             row.input_source = code.to_owned();
             return Ok(row);
         }
@@ -870,16 +883,35 @@ fn parse_block<'a>(
                 return Err(error("ON cannot be nested inside an event handler".into()));
             }
             let (_, event, rest) = next_command(code).map_err(error)?;
-            let (name, binding) = if event.contains('(') {
-                let (name, binding, suffix) = next_command(event.trim()).map_err(error)?;
+            let (name, arguments) = if event.contains('(') {
+                let (name, arguments, suffix) = next_command(event.trim()).map_err(error)?;
                 if !suffix.is_empty() {
                     return Err(error("expected one event binding in ON".into()));
                 }
-                let binding = sigiled_name(binding.trim(), "event binding").map_err(error)?;
-                (name, Some(binding.to_owned()))
+                (name, Some(arguments))
             } else {
                 (event, None)
             };
+            let (resolved_id, binding) = if name == "Resolved" {
+                let arguments =
+                    arguments.ok_or_else(|| error("Resolved expects a call ID".into()))?;
+                let mut args = top_level_arguments(arguments);
+                let id =
+                    expressions::parse(args.next().unwrap_or_default().trim()).map_err(error)?;
+                let binding = args.next();
+                if args.next().is_some() {
+                    return Err(error(
+                        "Resolved expects a call ID and optional event binding".into(),
+                    ));
+                }
+                (Some(id), binding)
+            } else {
+                (None, arguments)
+            };
+            let binding = binding
+                .map(|name| sigiled_name(name.trim(), "event binding").map(str::to_owned))
+                .transpose()
+                .map_err(error)?;
             if !rest.is_empty()
                 || !matches!(
                     name,
@@ -893,6 +925,7 @@ fn parse_block<'a>(
                         | "ScreenOpened"
                         | "DamageBlocked"
                         | "BlockInteracted"
+                        | "Resolved"
                 )
             {
                 return Err(error(format!(
@@ -905,6 +938,7 @@ fn parse_block<'a>(
                 handler: Some((name.to_owned(), body)),
                 input_source: code.into(),
                 event_binding: binding,
+                resolved_id,
                 ..Row::default()
             });
         } else {
@@ -1039,7 +1073,7 @@ fn validate_block<'a>(
 ) -> Result<(), ParseError> {
     for row in rows {
         let error = |message: String| parse_error(row.line, message);
-        if let Some(FunctionControl::Call(name)) = &row.control {
+        if let Some(FunctionControl::Call(name) | FunctionControl::AsyncCall(name)) = &row.control {
             let actual = row
                 .statement
                 .as_ref()
@@ -1071,6 +1105,9 @@ fn validate_block<'a>(
                 .collect()
         };
         if let Some((_, body)) = &row.handler {
+            if let Some(id) = &row.resolved_id {
+                validate(id, row.line)?;
+            }
             let event_binding = row
                 .event_binding
                 .as_deref()

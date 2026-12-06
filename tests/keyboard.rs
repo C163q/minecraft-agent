@@ -311,6 +311,38 @@ fn fallible_fixed_tick_preview_rejects_function_scripts_without_advancing_keyboa
 }
 
 #[test]
+fn fixed_tick_preview_rejects_async_calls_and_completion_listeners() {
+    for source in [
+        "FUNCTION $noop\nBEGIN\nEND\nBEGIN\nAsyncCall($noop)\nEND",
+        "BEGIN\nON(Resolved(\"id\"))\nBEGIN\nEND\nEND",
+    ] {
+        let script = Script::parse(source).unwrap();
+        assert!(Keyboard::default().try_play(&script).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn async_syntax_requires_a_static_function_and_a_whole_statement() {
+    for source in [
+        "AsyncCall()",
+        "AsyncCall(\"noop\")",
+        "AsyncCall($noop[0])",
+        "AsyncCall($noop,)",
+        "AsyncCall($noop) Key(w)",
+        "LET $id = AsyncCall($noop) + 1",
+        "RETURN AsyncCall($noop)",
+        "ON(Resolved)",
+        "ON(Resolved())",
+        "ON(Resolved(\"id\", \"event\"))",
+        "ON(Resolved(\"id\", $first, $second))",
+    ] {
+        let script = format!("FUNCTION $noop\nBEGIN\nEND\nBEGIN\n{source}\nEND");
+        let error = Script::parse(&script).unwrap_err();
+        assert_eq!(error.line, 5, "{source}: {error}");
+    }
+}
+
+#[test]
 fn multiline_value_statements_keep_strings_comments_and_the_first_source_line() {
     let script = Script::parse(
         r#"BEGIN

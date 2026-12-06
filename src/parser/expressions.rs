@@ -1,3 +1,4 @@
+use super::FunctionControl;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -93,19 +94,36 @@ pub(super) fn parse_args(source: &str) -> Result<Vec<Expr>, String> {
     Ok(arguments)
 }
 
-pub(super) fn parse_call(source: &str) -> Result<Option<(String, Vec<Expr>)>, String> {
+pub(super) fn parse_call(source: &str) -> Result<Option<(FunctionControl, Vec<Expr>)>, String> {
     let mut parser = Parser::new(source)?;
+    let asynchronous = parser.take("AsyncCall(");
     let Some(rest) = parser.rest.strip_prefix('$') else {
+        if asynchronous {
+            return Err("AsyncCall expects a function name as its first argument".into());
+        }
         return Ok(None);
     };
     parser.rest = rest;
     let name = parser.identifier()?;
-    if !parser.take("(") {
-        return Ok(None);
-    }
-    let arguments = parser.list(")")?;
+    let (control, arguments) = if asynchronous {
+        let arguments = if parser.take(")") {
+            Vec::new()
+        } else {
+            parser.expect(",")?;
+            if parser.rest.starts_with(')') {
+                return Err("expected an expression after ','".into());
+            }
+            parser.list(")")?
+        };
+        (FunctionControl::AsyncCall(name.to_owned()), arguments)
+    } else {
+        if !parser.take("(") {
+            return Ok(None);
+        }
+        (FunctionControl::Call(name.to_owned()), parser.list(")")?)
+    };
     parser.finish()?;
-    Ok(Some((name.into(), arguments)))
+    Ok(Some((control, arguments)))
 }
 
 struct Parser<'a> {
@@ -506,7 +524,7 @@ mod tests {
 
     #[test]
     fn user_functions_must_occupy_the_entire_expression() {
-        let Some((name, args)) =
+        let Some((FunctionControl::Call(name), args)) =
             parse_call(r#"$call([1, 2], Max($x, 2), "hello, world")"#).unwrap()
         else {
             panic!("expected a user call");
