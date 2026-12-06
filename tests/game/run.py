@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(root / "mod"))
 from build import build_jar, game_classpath
 from action_events import exercise_action_events
+from async_calls import exercise_async_calls
 from game_state import exercise_game, exercise_game_exit, inspect_title
 from mouse import exercise_mouse
 from PIL import Image
@@ -34,7 +35,8 @@ def has_pause_icon(path):
     return False
 
 
-def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, transition_delays=False, values_only=False, flow_only=False):
+def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, transition_delays=False,
+             values_only=False, flow_only=False, async_only=False):
     serial = 0
 
     def submit(method, params):
@@ -112,6 +114,9 @@ def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, t
     (work / "name-done").touch()
     wait_ready("ready")
     assert inspect()["world"] == "unpaused"
+    if async_only:
+        exercise_async_calls(work, log, play, rpc, block, inspect)
+        return
     from control_flow import exercise_flow
     if flow_only:
         exercise_flow(work, log, play, rpc, inspect)
@@ -247,6 +252,7 @@ def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, t
     assert not has_pause_icon(work / "resumed.png"), "pause indicator persisted after resuming"
     from functions import exercise_functions
     exercise_functions(work, log, play, rpc, block, inspect)
+    exercise_async_calls(work, log, play, rpc, block, inspect)
     from imports import exercise_imports
     exercise_imports(work, play, rpc, block, inspect)
     exercise_values(work, log, play, rpc, block, inspect)
@@ -266,6 +272,7 @@ def main():
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--control-flow", action="store_true", help="only verify script branches, loops and scope lifetimes")
     suite.add_argument("--input-values", action="store_true", help="only verify script values across the game and MCP")
+    suite.add_argument("--async-calls", action="store_true", help="only verify asynchronous calls and completion listeners")
     suite.add_argument("--codex", action="store_true", help="also verify the image and aim in a live Codex CLI session")
     suite.add_argument("--world-transitions", action="store_true", help="only verify single-player save transitions")
     suite.add_argument("--transition-delays", action="store_true", help="verify save transitions with timeout and cancellation")
@@ -317,7 +324,7 @@ def main():
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             try:
                 exercise(client, work, log, env if args.codex else None, wait_ready,
-                         transitions_only, args.transition_delays, args.input_values, args.control_flow)
+                         transitions_only, args.transition_delays, args.input_values, args.control_flow, args.async_calls)
             finally:
                 client.stdin.close()
                 try:

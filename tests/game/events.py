@@ -202,4 +202,31 @@ def exercise_events(work, log, play, rpc, block, inspect, codex_env=None):
                 dict(block("Wait(40)"), include_screenshot=False)})
     assert moved.get("isError") and "world changed" in moved["content"][0]["text"], moved
     assert inspect()["queue"]["total"] == 0
+    # Only the death handler survives the dimension change. Its return must settle the
+    # interrupted tool request without publishing the async function's result as the entry's.
+    send(["Wait(1)"], 1)
+    hit("change-level")
+    moved = rpc("tools/call", {"name": "input_script", "arguments":
+                dict(block("Wait(200)"), include_screenshot=False)})
+    assert moved.get("isError") and "world changed" in moved["content"][0]["text"], moved
+    send(["Wait(35)"], 35)
+    hit("lethal-immediate")
+    finished = play({"script": dedent("""\
+        FUNCTION $watch
+        BEGIN
+            ON(Death)
+            BEGIN
+                Wait(20)
+                RETURN 9
+            END
+            Wait(100)
+        END
+        BEGIN
+            AsyncCall($watch)
+            Wait(100)
+        END
+    """), "include_screenshot": False}, None, "async-cross-dimension-death")
+    assert finished["pause_reason"] == "end" and 0 < finished["ticks"] < 100, finished
+    assert "return_value" not in finished and [e["event"] for e in finished["events"]] == ["Death"], finished
+    assert inspect()["queue"]["total"] == 0
     print("PASS: event offsets, repeated observations, listener origins, golden hearts, shield, cooldown and explicit PNGs.")

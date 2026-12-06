@@ -64,6 +64,7 @@ python3 tests/game/run.py /absolute/game-root/versions/26.3-Fabric/26.3-Fabric.j
 | --- | --- |
 | `--control-flow` | 分支、循环、监听作用域、暂停恢复与共享零拍额度 |
 | `--input-values` | 变量、事件值、跨拍赋值、日志与错误后保留的输入 |
+| `--async-calls` | 异步调用的同拍键盘输入、完成监听、队列快照及暂停恢复 |
 | `--world-transitions` | 创建、保存退出、重开存档与需要用户选择的界面 |
 | `--transition-delays` | 存档切换，并延迟服务器启动和停止以验证取消、超时与过渡帧 |
 | `--codex` | 在常规测试中加入独立 Codex CLI 会话，让模型根据 MCP 图片标点、瞄准并观察结果。需要已配置的 CLI 和模型访问权限，可通过 `MINECRAFT_AGENT_CODEX_MODEL` 指定模型，记录在测试目录的 `codex-mouse/` 下 |
