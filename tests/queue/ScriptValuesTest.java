@@ -185,7 +185,24 @@ public final class ScriptValuesTest {
         fails(() -> ScriptValues.validateFormat("{}", 0), "placeholder");
     }
 
+    private static void resolvedListenerOperands() {
+        var target = json("""
+            {"expr":["index",["var","jobs"],["num","0"]],"bind":"hit"}
+            """).getAsJsonObject();
+        var values = InputValues.read(target, "Resolved", null, false);
+        check(values.expr().equals(target.get("expr")) && values.binding().equals("hit"));
+        for (String invalid : List.of("{}", "{\"expr\":[\"num\",\"1\"]}")) {
+            try {
+                InputValues.read(json(invalid).getAsJsonObject(), "Resolved", null, false);
+                throw new AssertionError("accepted invalid completion ID expression: " + invalid);
+            } catch (IllegalArgumentException expected) {
+                check(expected.getMessage().contains("expression") || expected.getMessage().contains("string"));
+            }
+        }
+    }
+
     public static void main(String[] args) {
+        resolvedListenerOperands();
         numbers();
         comparisons();
         booleanNegationAndCollectionLength();

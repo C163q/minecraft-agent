@@ -18,14 +18,18 @@ record InputValues(String op, JsonElement target, JsonElement expr, String bindi
     static final InputValues NONE = new InputValues("", null, null, null, null, List.of(), List.of());
 
     static InputValues read(JsonObject value, String event, String call, boolean returned) {
-        if (value == null) return NONE;
+        boolean resolved = "Resolved".equals(event);
+        if (value == null) {
+            if (resolved) throw new IllegalArgumentException("missing Resolved ID expression");
+            return NONE;
+        }
         var op = value.has("op") ? ScriptValues.string(value.get("op")) : "";
         Set<String> fields = switch (op) {
             case "let", "set" -> call == null ? Set.of("op", "target", "expr") : Set.of("op", "target", "args");
             case "wait" -> Set.of("op", "expr");
             case "print" -> Set.of("op", "format", "args");
             case "input" -> Set.of("op", "actions");
-            case "" -> event != null ? Set.of("bind") : call != null ? Set.of("args") : returned ? Set.of("expr") : Set.of();
+            case "" -> resolved ? Set.of("bind", "expr") : event != null ? Set.of("bind") : call != null ? Set.of("args") : returned ? Set.of("expr") : Set.of();
             default -> throw new IllegalArgumentException("unknown value operation " + op);
         };
         boolean assignment = op.equals("let") || op.equals("set");
@@ -48,9 +52,10 @@ record InputValues(String op, JsonElement target, JsonElement expr, String bindi
             if (format == null) throw new IllegalArgumentException("missing print format");
             ScriptValues.validateFormat(format, args.size());
         }
-        if (op.equals("wait") || (call == null && assignment) || (returned && !value.isEmpty())) {
+        if (resolved || op.equals("wait") || (call == null && assignment) || (returned && !value.isEmpty())) {
             if (expr == null) throw new IllegalArgumentException("missing expression");
             var constant = ScriptValues.constant(expr);
+            if (resolved) constant.ifPresent(ScriptValues::string);
             if (op.equals("wait")) constant.ifPresent(ScriptValues::waitTicks);
         }
         var actions = new ArrayList<Action>();

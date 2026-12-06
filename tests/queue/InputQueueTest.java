@@ -311,6 +311,64 @@ public final class InputQueueTest {
         equal(null, controls());
     }
 
+    void completionEnvelopeAcceptsMaximumDepthReturn() {
+        String nested = "[\"lit\",null]";
+        for (int i = 1; i < 48; ++i) nested = "[\"array\"," + nested + "]";
+        // Legal return values remain readable through the event wrapper's extra object level.
+        program(definition("worker", returnValue(5, nested)), async(2, "worker", JOB),
+            resolved(3, JOB, returnValue(4, EVENT_VALUE)));
+        equal("end", controls());
+        var result = queue.takeReturnValue();
+        for (int i = 1; i < 48; ++i) result = result.getAsJsonArray().get(0);
+        equal(true, result.isJsonNull());
+    }
+
+    static void asyncIdsRemainDistinctAcrossGameInstances() {
+        var ids = new java.util.HashSet<String>();
+        for (int i = 0; i < 2; ++i) {
+            var engine = new InputQueueTest();
+            engine.program(definition("worker", ACTION), async(2, "worker", JOB), returnValue(3, JOB));
+            equal("end", engine.controls());
+            equal(true, ids.add(engine.queue.takeReturnValue().getAsString()));
+        }
+    }
+
+    void detachedDeathCanFinishWithAsyncWork() {
+        for (boolean explicit : List.of(true, false)) {
+            var last = explicit ? returnValue(18, "[\"num\",\"9\"]") : print(18, "[\"lit\",\"done\"]");
+            program(definition("watch", listener("Death", async(17, "kid", null), last), ACTION) + ","
+                + definition("kid", ACTION), async(3, "watch", null), ACTION);
+            equal(null, controls());
+            queue.retainObservation(queue.observe("Death"));
+            equal("end", controls());
+            equal(null, queue.takeReturnValue());
+            equal(1, queue.inspect().size());
+            tick("s");
+            equal(null, controls());
+        }
+    }
+
+    void respawnInvalidatesOldAsyncIdsInRetainedHandlers() {
+        for (String work : List.of(ACTION, returned(3))) {
+            String definitions = definition("worker", work) + ","
+                + definition("check", resolved(10, JOB, PAUSE));
+            var survivor = listener("Death", control(9, "\"call\":\"check\",\"v\":{\"args\":[" + JOB + "]}"));
+            var rows = String.join(",", async(2, "worker", JOB), survivor, ACTION);
+            queue.submit(wire("{\"queue_version\":1,\"persistent\":[],\"functions\":{" + definitions
+                + "},\"params\":{\"check\":[\"job\"]},\"runs\":[" + rows + "]}", "s"));
+            equal(null, controls());
+            queue.retainObservation(queue.observe("Death"));
+            try {
+                controls();
+                throw new AssertionError("retained handler resolved an ID from the previous world");
+            } catch (InputQueue.ValueFailure expected) {
+                equal(10, expected.line());
+                equal(true, expected.getMessage().contains("ID"));
+            }
+            equal(true, queue.isEmpty());
+        }
+    }
+
     void onlyThisDeathsHandlersCrossDimensions() {
         String program = """
             {"queue_version":1,"persistent":[],"runs":[
@@ -1413,7 +1471,290 @@ public final class InputQueueTest {
         equal(JsonParser.parseString("5"), queue.takeReturnValue());
     }
 
+    private static final String JOB = "[\"var\",\"job\"]";
+    private static final String EVENT_VALUE = "[\"field\",[\"var\",\"done\"],\"value\"]";
+
+    private static String async(int line, String name, String target) {
+        return control(line, "\"async\":true,\"call\":\"" + name + "\""
+            + (target == null ? "" : ",\"v\":{\"op\":\"let\",\"target\":" + target + "}"));
+    }
+
+    private static String resolved(int line, String id, String... body) {
+        return control(line, "\"event\":\"Resolved\",\"v\":{\"expr\":" + id + ",\"bind\":\"done\"},\"body\":["
+            + String.join(",", body) + "]");
+    }
+
+    void asyncInputsMergeAndResolveOnOwnersFinalTick() {
+        var output = new java.util.ArrayList<String>();
+        var release = ACTION.replace("temporary", "release");
+        program(definition("worker", release, returnValue(20, "[\"num\",\"7\"]")), ACTION,
+            async(3, "worker", JOB), resolved(4, JOB, print(5, EVENT_VALUE)),
+            resolved(6, JOB, print(7, EVENT_VALUE)), ACTION);
+        tick("s");
+        equal(null, controls(output));
+        equal(Set.of(), queue.input().held());
+        queue.advance();
+        equal("end", controls(output));
+        equal(List.of("7\n", "7\n"), output);
+        equal(null, queue.takeReturnValue());
+        equal(List.of(), queue.listeners());
+    }
+
+    void completedJobSurvivesLauncherAndDeliversAtLateRegistration() {
+        var output = new java.util.ArrayList<String>();
+        var object = "[\"object\",[\"score\",[\"num\",\"9\"]]]";
+        program(definition("worker", returnValue(20, object)) + ","
+                + definition("launch", async(10, "worker", JOB), returnValue(11, JOB)),
+            control(2, "\"call\":\"launch\",\"v\":{\"op\":\"let\",\"target\":" + JOB + "}"), ACTION,
+            resolved(4, JOB, print(5, "[\"field\"," + EVENT_VALUE + ",\"score\"]")),
+            print(6, "[\"lit\",\"parent\"]"), resolved(7, JOB, print(8, "[\"lit\",\"again\"]")));
+        tick("s");
+        equal("end", controls(output));
+        equal(List.of("9\n", "parent\n", "again\n"), output);
+    }
+
+    void asyncReturnFromGameHandlerLeavesParentRunning() {
+        var output = new java.util.ArrayList<String>();
+        program(definition("worker", listener("Hurt", returnValue(20, "[\"num\",\"42\"]")), ACTION, ACTION),
+            async(3, "worker", JOB), resolved(4, JOB, print(5, EVENT_VALUE)), ACTION, ACTION);
+        tick("s");
+        equal(true, queue.observe("Hurt") > 0);
+        equal(null, controls(output));
+        equal(List.of("42\n"), output);
+        tick("s");
+        equal("end", controls());
+        equal(null, queue.takeReturnValue());
+    }
+
+    void nestedLateHandlerRunsBeforeWatchedWorkerContinues(boolean returning) {
+        var output = new java.util.ArrayList<String>();
+        var nine = "[\"num\",\"9\"]";
+        program(definition("done") + "," + definition("worker", async(10, "done", JOB), ACTION,
+            resolved(11, JOB, returning ? returnValue(12, "[\"num\",\"4\"]") : print(12, "[\"lit\",\"late\"]")),
+            print(13, "[\"lit\",\"after\"]"), returnValue(14, nine)),
+            async(2, "worker", JOB), resolved(3, JOB, print(4, EVENT_VALUE)), ACTION);
+        tick("s");
+        equal("end", controls(output));
+        equal(returning ? List.of("4\n") : List.of("late\n", "after\n", "9\n"), output);
+    }
+
+    void newerClearPrecedesWatchedWorker() {
+        var output = new java.util.ArrayList<String>();
+        program(definition("worker", ACTION, print(10, "[\"lit\",\"stale\"]")),
+            async(2, "worker", JOB), resolved(3, JOB, PAUSE), ACTION);
+        tick("s");
+        program("", print(3, "[\"lit\",\"new\"]"), control(4, "\"clear\":true"));
+        equal("end", controls(output));
+        equal(List.of("new\n"), output);
+    }
+
+    void asyncFunctionScopeExpiresOrDefersItsFinalTickHandlers(boolean pause) {
+        var output = new java.util.ArrayList<String>();
+        program(definition("worker", listener("Hurt", pause ? PAUSE : ACTION, print(20, "[\"lit\",\"handler\"]")), ACTION),
+            async(2, "worker", JOB), resolved(3, JOB, print(4, "[\"lit\",\"resolved\"]")), ACTION, ACTION);
+        tick("s");
+        queue.observe("Hurt");
+        if (pause) {
+            equal("pause", controls(output));
+            equal(List.of(), output);
+        }
+        equal(null, controls(output));
+        equal(pause ? List.of("handler\n", "resolved\n") : List.of("resolved\n"), output);
+        tick("s");
+        equal("end", controls(output));
+    }
+
+    void finalAsyncPauseRetainsListenerUntilResume() {
+        program(definition("worker", listener("Hurt", returnValue(10, "[\"num\",\"8\"]")), PAUSE),
+            async(2, "worker", JOB), resolved(3, JOB, print(4, EVENT_VALUE)), ACTION);
+        equal("pause", controls());
+        equal(true, queue.observe("Hurt") > 0);
+        var output = new java.util.ArrayList<String>();
+        equal(null, controls(output));
+        equal(List.of("8\n"), output);
+    }
+
+    void simultaneousObservationsDispatchInRegistrationOrder() {
+        String second = "[\"var\",\"second\"]";
+        var log = new java.util.ArrayList<String>();
+        var journal = new EventJournal();
+        program(definition("worker", ACTION, returned(20)), async(2, "worker", JOB), async(3, "worker", second),
+            resolved(4, second, print(5, "[\"lit\",\"second\"]")),
+            listener("Hurt", print(7, "[\"lit\",\"hurt\"]")),
+            resolved(8, JOB, print(9, EVENT_VALUE)), resolved(10, JOB, print(11, "[\"lit\",\"first\"]")), ACTION);
+        equal(null, controls());
+        var ids = queue.activeCalls().stream().map(InputQueue.ActiveCall::async_id).toList();
+        equal(2, Set.copyOf(ids).size());
+        equal(ids, queue.inspect().stream().map(InputQueue.Entry::async_id).filter(Objects::nonNull).distinct().toList());
+        equal(ids.get(1), queue.listeners().getFirst().resolved_id());
+        equal(ids.get(0), queue.listeners().getLast().resolved_id());
+        equal(Set.of("s"), queue.input().held());
+        queue.observe("Hurt", null, journal);
+        queue.advance();
+        equal("end", queue.controls(() -> false, () -> {}, log::add, journal));
+        equal(List.of("second\n", "hurt\n", "null\n", "first\n"), log);
+        var events = journal.seal().entries();
+        equal(List.of("Hurt", "Resolved", "Resolved"), events.stream().map(EventJournal.Entry::event).toList());
+        equal(List.of(8, 10), events.get(1).listeners().stream().map(InputQueue.Origin::line).toList());
+        equal(true, events.get(1).fields().get("value").isJsonNull());
+        equal(ids.get(0), events.get(1).fields().get("id").getAsString());
+        equal(ids.get(1), events.getLast().listeners().getFirst().resolved_id());
+    }
+
+    void clearListenersPreservesUnfinishedChildAndOldSubmissionResults() {
+        var journal = new EventJournal();
+        var log = new java.util.ArrayList<String>();
+        program(definition("worker", ACTION), async(2, "worker", JOB), resolved(3, JOB, PAUSE),
+            control(4, "\"clear_listeners\":true"), ACTION, PAUSE,
+            resolved(6, JOB, print(7, EVENT_VALUE)), resolved(8, JOB, print(9, EVENT_VALUE)), ACTION);
+        tick("s");
+        equal("pause", controls());
+        equal(List.of(), queue.listeners());
+        program("", ACTION);
+        equal(null, queue.controls(() -> false, () -> {}, log::add, journal));
+        equal(List.of("null\n", "null\n"), log);
+        var events = journal.seal().entries();
+        equal(2, events.size());
+        equal(events.getFirst().fields(), events.getLast().fields());
+        equal(6, events.getFirst().listeners().getFirst().line());
+        equal(8, events.getLast().listeners().getFirst().line());
+        tick("s");
+        equal("end", controls());
+    }
+
+    private long parameterizedProgram(String params, String definitions, String... main) {
+        return queue.submit(wire("{\"queue_version\":1,\"persistent\":[],\"functions\":{" + definitions
+            + "},\"params\":{" + params + "},\"runs\":[" + String.join(",", main) + "]}", "s"));
+    }
+
+    void canceledJobCannotBeObservedBySurvivingWorker() {
+        parameterizedProgram("\"wipe\":[\"job\"]",
+            definition("worker", ACTION, ACTION) + "," + definition("wipe", control(8, "\"clear\":true"),
+                resolved(9, JOB, PAUSE)), async(2, "worker", JOB),
+            control(3, "\"async\":true,\"call\":\"wipe\",\"v\":{\"args\":[" + JOB + "]}"));
+        try {
+            controls();
+            throw new AssertionError("accepted a canceled async call ID");
+        } catch (InputQueue.ValueFailure expected) {
+            equal(9, expected.line());
+            equal(List.of(), queue.inspect());
+        }
+    }
+
+    void foreignJobLookupKeepsOriginalWorker() {
+        program(definition("worker", ACTION, ACTION), async(2, "worker", JOB), ACTION, returnValue(4, JOB));
+        tick("s");
+        equal("end", controls());
+        var foreign = queue.takeReturnValue();
+        program("", resolved(7, "[\"lit\"," + foreign + "]", PAUSE));
+        try {
+            controls();
+            throw new AssertionError("accepted an async call ID from another submission");
+        } catch (InputQueue.ValueFailure expected) {
+            equal(7, expected.line());
+            equal(1, queue.inspect().size());
+            equal(foreign.getAsString(), queue.inspect().getFirst().async_id());
+        }
+    }
+
+    void newerWorkerObservesOlderWorkerBeforeTheyBothExit() {
+        var output = new java.util.ArrayList<String>();
+        String slow = "[\"var\",\"slow\"]", middle = "[\"var\",\"middle\"]";
+        parameterizedProgram("\"middle\":[\"job\"],\"newest\":[\"job\"]",
+            definition("slow", ACTION, ACTION)
+            + "," + definition("middle", resolved(20, JOB, PAUSE), ACTION)
+            + "," + definition("newest", resolved(30, JOB, print(31, "[\"lit\",\"middle\"]")), ACTION),
+            async(2, "slow", slow), control(3, "\"async\":true,\"call\":\"middle\",\"v\":{\"op\":\"let\",\"target\":"
+                + middle + ",\"args\":[" + slow + "]}"), control(4, "\"async\":true,\"call\":\"newest\",\"v\":{"
+                + "\"op\":\"let\",\"target\":" + JOB + ",\"args\":[" + middle + "]}"),
+            resolved(5, JOB, print(6, "[\"lit\",\"newest\"]")), ACTION);
+        tick("s");
+        equal("end", controls(output));
+        equal(List.of("middle\n", "newest\n"), output);
+        equal(1, queue.inspect().size());
+        tick("s");
+        equal(null, controls());
+        equal(List.of(), queue.inspect());
+    }
+
+    void childClearCompletesTheRequestAfterItsOwnRemainingTicks() {
+        var output = new java.util.ArrayList<String>();
+        program(definition("wipe", control(7, "\"clear\":true"), ACTION, PAUSE, ACTION,
+                returnValue(10, "[\"num\",\"88\"]")),
+            async(2, "wipe", null), print(3, "[\"lit\",\"cleared\"]"));
+        tick("s");
+        equal("pause", controls(output));
+        tick("s");
+        equal("end", controls(output));
+        equal(null, queue.takeReturnValue());
+        equal(List.of(), output);
+        equal(List.of(), queue.inspect());
+    }
+
+    void asyncValueFailureReportsChildStackAndDiscardsOnlyItsSubmission() {
+        submit("Wait 9");
+        var source = "[\"var\",\"source\"]";
+        long owner = parameterizedProgram("\"worker\":[\"source\"]",
+            definition("worker", ACTION, print(12, source), print(13, "[\"index\"," + source + ",[\"num\",\"2\"]]")),
+            value(2, "let", source, "[\"array\",[\"num\",\"7\"]]"),
+            control(3, "\"async\":true,\"call\":\"worker\",\"v\":{\"args\":[" + source + "]}"),
+            value(4, "set", source, "[\"array\"]"), ACTION, ACTION);
+        tick("s");
+        var output = new java.util.ArrayList<String>();
+        try {
+            controls(output);
+            throw new AssertionError("missing index failure from async call");
+        } catch (InputQueue.ValueFailure expected) {
+            equal(owner, expected.block());
+            equal(13, expected.line());
+            equal(List.of("worker"), expected.call_stack().stream().map(InputQueue.Call::name).toList());
+            equal(List.of("[7]\n"), output);
+            equal(1, queue.inspect().size());
+            equal("8", queue.inspect().getFirst().remaining_ticks());
+        }
+    }
+
+    void asyncLaunchesShareCallDepthAndBudget() {
+        submit("Wait 3");
+        var retained = queue.inspect();
+        program(definition("f", async(8, "f", null)), async(2, "f", null));
+        try {
+            controls();
+            throw new AssertionError("unbounded nested async calls");
+        } catch (InputQueue.FunctionLimit expected) {
+            equal(33, expected.call_stack().size());
+            equal(retained, queue.inspect());
+        }
+        String calls = String.join(",", java.util.Collections.nCopies(4095, async(4, "empty", null)));
+        program(definition("empty"), calls, call(5, "empty"), PAUSE, async(6, "empty", null));
+        equal("pause", controls());
+        try {
+            controls();
+            throw new AssertionError("async call ignored shared entry budget");
+        } catch (InputQueue.FunctionLimit expected) {
+            equal(6, expected.line());
+            equal(retained, queue.inspect());
+        }
+    }
+
     public static void main(String[] args) {
+        new InputQueueTest().simultaneousObservationsDispatchInRegistrationOrder();
+        new InputQueueTest().clearListenersPreservesUnfinishedChildAndOldSubmissionResults();
+        new InputQueueTest().canceledJobCannotBeObservedBySurvivingWorker();
+        new InputQueueTest().foreignJobLookupKeepsOriginalWorker();
+        new InputQueueTest().newerWorkerObservesOlderWorkerBeforeTheyBothExit();
+        new InputQueueTest().childClearCompletesTheRequestAfterItsOwnRemainingTicks();
+        new InputQueueTest().asyncValueFailureReportsChildStackAndDiscardsOnlyItsSubmission();
+        new InputQueueTest().asyncLaunchesShareCallDepthAndBudget();
+        new InputQueueTest().nestedLateHandlerRunsBeforeWatchedWorkerContinues(false);
+        new InputQueueTest().nestedLateHandlerRunsBeforeWatchedWorkerContinues(true);
+        new InputQueueTest().newerClearPrecedesWatchedWorker();
+        new InputQueueTest().asyncFunctionScopeExpiresOrDefersItsFinalTickHandlers(false);
+        new InputQueueTest().asyncFunctionScopeExpiresOrDefersItsFinalTickHandlers(true);
+        new InputQueueTest().finalAsyncPauseRetainsListenerUntilResume();
+        new InputQueueTest().asyncInputsMergeAndResolveOnOwnersFinalTick();
+        new InputQueueTest().completedJobSurvivesLauncherAndDeliversAtLateRegistration();
+        new InputQueueTest().asyncReturnFromGameHandlerLeavesParentRunning();
         new InputQueueTest().handlerEndContinuesWaitingAndCanTriggerAgain();
         new InputQueueTest().resumedHandlerEndDoesNotStopNewSubmission();
         new InputQueueTest().detachedDeathHandlersFinishOriginalRequestTogether();
@@ -1469,6 +1810,10 @@ public final class InputQueueTest {
         new InputQueueTest().detachedReturnStopsOnlyOriginalRequest();
         new InputQueueTest().validatesUnusedFunctionsAtomically();
         new InputQueueTest().depthAndBudget();
+        new InputQueueTest().completionEnvelopeAcceptsMaximumDepthReturn();
+        asyncIdsRemainDistinctAcrossGameInstances();
+        new InputQueueTest().detachedDeathCanFinishWithAsyncWork();
+        new InputQueueTest().respawnInvalidatesOldAsyncIdsInRetainedHandlers();
         new InputQueueTest().onlyThisDeathsHandlersCrossDimensions();
         new InputQueueTest().lastExplicitPauseExpiresOwner();
         new InputQueueTest().onlyClearingListenersPreservesOldControls();

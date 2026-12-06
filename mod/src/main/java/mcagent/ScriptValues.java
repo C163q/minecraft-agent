@@ -57,8 +57,17 @@ final class ScriptValues {
         }
 
         void declare(String name, JsonElement value, boolean readOnly) {
-            if (locals.containsKey(name)) throw new Failure("duplicate declaration $" + name);
-            locals.put(name, new Binding(copy(value), readOnly));
+            define(name, new Binding(copy(value), readOnly));
+        }
+
+        // The event owns this snapshot and its payload was checked before the call returned.
+        // Counting the envelope against the payload limit would reject valid maximum-depth returns.
+        void bindCompletion(String name, JsonObject snapshot) {
+            define(name, new Binding(snapshot, true));
+        }
+
+        private void define(String name, Binding binding) {
+            if (locals.putIfAbsent(name, binding) != null) throw new Failure("duplicate declaration $" + name);
         }
 
         private Binding binding(String name) {

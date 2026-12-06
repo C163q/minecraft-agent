@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import java.util.*;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -15,12 +16,12 @@ import java.util.function.ToIntFunction;
 final class InputQueue {
     private static final int MAX_ENTRIES_PER_TICK = 4096;
     static final List<String> EVENT_NAMES = List.of("Hurt", "HpLost", "Death", "CollideX", "CollideZ",
-        "BlockBroken", "LeftGround", "ScreenOpened", "DamageBlocked", "BlockInteracted");
+        "BlockBroken", "LeftGround", "ScreenOpened", "DamageBlocked", "BlockInteracted", "Resolved");
     record Call(long id, String name, int line, String file) {}
-    record Origin(String event, long block, int line, List<Call> call_stack) {}
-    record ListenerState(String event, long block, int line, String state, List<Call> call_stack) {}
-    record ActiveCall(long block, List<Call> call_stack, Integer last_line, String next, Integer next_line) {}
-    record Entry(long block, int line, String file, String source, String remaining_ticks, Origin listener, List<Call> call_stack) {}
+    record Origin(String event, long block, int line, List<Call> call_stack, String resolved_id) {}
+    record ListenerState(String event, long block, int line, String state, List<Call> call_stack, String resolved_id) {}
+    record ActiveCall(long block, List<Call> call_stack, Integer last_line, String next, Integer next_line, String async_id) {}
+    record Entry(long block, int line, String file, String source, String remaining_ticks, Origin listener, List<Call> call_stack, String async_id) {}
 
     static class ValueFailure extends RuntimeException {
         private final long block;
@@ -65,10 +66,10 @@ final class InputQueue {
         final String binding;
         boolean handling;
 
-        Listener(long order, Frame owner, Run run) {
+        Listener(long order, Frame owner, Run run, String resolvedId) {
             this.order = order;
             this.owner = owner;
-            this.origin = new Origin(run.event, owner.block.submission.id, run.line, owner.stack);
+            this.origin = new Origin(run.event, owner.block.submission.id, run.line, owner.stack, resolvedId);
             this.body = run.body;
             this.captured = owner.scope.child();
             this.binding = run.values.binding();
@@ -86,7 +87,7 @@ final class InputQueue {
     private record Run(int line, String file, String source, long ticks, Set<String> legacyHeld,
                        Map<String,String> keys, MouseDispatch.Actions mouse,
                        boolean waitMouse, boolean clear, boolean pause, String event, List<Run> body,
-                       boolean clearListeners, Path screenshot, String call, boolean returned, InputValues values,
+                       boolean clearListeners, Path screenshot, String call, boolean async, boolean returned, InputValues values,
                        Flow flow) {}
 
     private record RunDecoder(Set<String> knownKeys, boolean incremental, Map<String,List<String>> params) {
@@ -121,6 +122,10 @@ final class InputQueue {
                     if (!params.containsKey(call)) throw new IllegalArgumentException("undefined function $" + call);
                     controls++;
                 }
+                boolean async = json.has("async");
+                if (async && (call == null || !json.get("async").isJsonPrimitive() ||
+                        !json.getAsJsonPrimitive("async").isBoolean() || !json.get("async").getAsBoolean()))
+                    throw new IllegalArgumentException("expected async: true on a function call");
                 boolean returned = json.has("return");
                 if (returned) {
                     var value = json.get("return");
@@ -173,7 +178,7 @@ final class InputQueue {
                 else if (!incremental) source = "legacy input, held " + held;
                 else source = "input at line " + line;
                 return new Run(line, file, source, ticks, incremental ? null : held, actions, mouse, wait, clear, pause,
-                    event, body, clearListeners, screenshot, call, returned, values, flow);
+                    event, body, clearListeners, screenshot, call, async, returned, values, flow);
             } catch (InvalidRun error) {
                 throw error;
             } catch (RuntimeException error) {
@@ -255,6 +260,8 @@ final class InputQueue {
     private static final class Submission {
         final Map<String,List<Run>> functions = new HashMap<>();
         final Map<String,List<String>> params = new HashMap<>();
+        // Java null marks a running call. JsonNull is a completed script value.
+        final Map<String,JsonElement> jobs = new HashMap<>();
         long id, budgetTick;
         int entries;
 
@@ -345,14 +352,25 @@ final class InputQueue {
         final boolean onlyClearsListeners;
         long id, observation, group;
         boolean detached;
+        final String asyncId;
+
+        boolean asyncRoot() { return asyncId != null && listener == null; }
+        boolean entry() { return asyncId == null && listener == null; }
 
         private Block(Submission submission, Set<String> legacyFinal, Listener listener, List<Run> body,
                       ScriptValues.Scope scope) {
+            this(submission, legacyFinal, listener, body, scope,
+                listener == null ? null : listener.owner.block.asyncId, listener == null ? null : listener.owner.stack);
+        }
+
+        private Block(Submission submission, Set<String> legacyFinal, Listener listener, List<Run> body,
+                      ScriptValues.Scope scope, String asyncId, List<Call> stack) {
+            this.asyncId = asyncId;
             this.submission = submission;
             this.legacyFinal = legacyFinal;
             this.listener = listener;
             var owner = listener == null ? null : listener.owner;
-            frames.push(new Frame(this, owner, FrameKind.ROOT, owner == null ? null : owner.stack, body, scope, null));
+            frames.push(new Frame(this, owner, FrameKind.ROOT, stack, body, scope, null));
             onlyClearsListeners = !body.isEmpty() && body.stream().allMatch(Run::clearListeners);
         }
 
@@ -396,8 +414,12 @@ final class InputQueue {
         }
     }
 
+    private static final Comparator<Block> CONTROL_ORDER = Comparator.comparingLong((Block b) -> b.group).reversed()
+        .thenComparingLong(b -> b.listener == null ? 0 : b.listener.order);
+
     private final SequencedSet<Block> blocks = new LinkedHashSet<>();
     private final TreeSet<String> persistent = new TreeSet<>();
+    private final String asyncIdPrefix = UUID.randomUUID() + "/";
     private long lastId, lastRegistration, lastCall, lastGroup, tick;
     private final List<Listener> listeners = new ArrayList<>();
     private final List<Block> pending = new ArrayList<>();
@@ -411,27 +433,56 @@ final class InputQueue {
     }
 
     long observe(String event, JsonObject fields, EventJournal journal) {
+        return observe(event, null, fields, journal);
+    }
+
+    private long observe(String event, String resolvedId, JsonObject fields, EventJournal journal) {
         var accepted = journal != null && journal.isOpen() ? new ArrayList<Origin>() : null;
         long observation = 0;
         for (var listener : listeners) {
-            if (!listener.handling && listener.origin.event.equals(event)) {
-                listener.handling = true;
-                var scope = listener.captured.child();
-                if (listener.binding != null) {
-                    var snapshot = fields == null ? new JsonObject() : fields.deepCopy();
-                    snapshot.addProperty("event", event);
-                    scope.declare(listener.binding, snapshot, true);
-                }
-                var block = new Block(listener.owner.block.submission, null, listener, listener.body, scope);
-                block.id = ++lastId;
-                if (observation == 0) observation = block.id;
-                block.observation = observation;
-                pending.add(block);
-                if (accepted != null) accepted.add(listener.origin);
-            }
+            if (listener.handling || !listener.origin.event.equals(event)
+                    || !Objects.equals(listener.origin.resolved_id, resolvedId)) continue;
+            var block = handler(listener, fields);
+            if (observation == 0) observation = block.id;
+            block.observation = observation;
+            pending.add(block);
+            if (accepted != null) accepted.add(listener.origin);
         }
         if (accepted != null && !accepted.isEmpty()) journal.record(event, fields, accepted);
         return observation;
+    }
+
+    private Block handler(Listener listener, JsonObject fields) {
+        listener.handling = true;
+        var scope = listener.captured.child();
+        if (listener.binding != null) {
+            var snapshot = fields == null ? new JsonObject() : fields.deepCopy();
+            snapshot.addProperty("event", listener.origin.event);
+            if (listener.origin.resolved_id != null) scope.bindCompletion(listener.binding, snapshot);
+            else scope.declare(listener.binding, snapshot, true);
+        }
+        var block = new Block(listener.owner.block.submission, null, listener, listener.body, scope);
+        block.id = ++lastId;
+        return block;
+    }
+
+    private static JsonObject resultFields(String id, JsonElement value) {
+        var fields = new JsonObject();
+        fields.addProperty("id", id);
+        fields.add("value", value);
+        return fields;
+    }
+
+    private void deliverLate(Listener listener, JsonElement value, Boundary boundary) {
+        var fields = resultFields(listener.origin.resolved_id, value);
+        var block = handler(listener, fields);
+        block.observation = block.id;
+        block.group = ++lastGroup;
+        blocks.add(block);
+        if (boundary.journal != null && boundary.journal.isOpen())
+            boundary.journal.record("Resolved", fields, List.of(listener.origin));
+        boundary.work.addFirst(listener.owner.block);
+        boundary.work.addFirst(block);
     }
 
     /** Called at observation time, before the new handlers have entered the tick queue. */
@@ -449,10 +500,20 @@ final class InputQueue {
         blocks.removeIf(b -> b.observation != observation);
         pending.removeIf(b -> b.observation != observation);
         if (completingForeground != null && completingForeground.observation != observation) completingForeground = null;
-        for (var block : blocks) block.detached = true;
-        for (var block : pending) block.detached = true;
+        for (var block : blocks) detachAfterRespawn(block);
+        for (var block : pending) detachAfterRespawn(block);
         listeners.clear();
         persistent.clear();
+    }
+
+    private static void detachAfterRespawn(Block handler) {
+        handler.detached = true;
+        // Only the death handlers cross dimensions. Their captured IDs refer to the previous world.
+        handler.submission.jobs.clear();
+    }
+
+    private boolean hasDetachedForeground() {
+        return blocks.stream().anyMatch(b -> b.detached && b.submission == foreground);
     }
 
     boolean hasObserved() { return !pending.isEmpty(); }
@@ -469,7 +530,7 @@ final class InputQueue {
 
     List<ListenerState> listeners() {
         return listeners.stream().map(l -> new ListenerState(l.origin.event, l.origin.block,
-            l.origin.line, l.handling ? "handling" : "ready", l.origin.call_stack)).toList();
+            l.origin.line, l.handling ? "handling" : "ready", l.origin.call_stack, l.origin.resolved_id)).toList();
     }
 
     List<Origin> pauseListeners() { return pauseListeners; }
@@ -534,10 +595,13 @@ final class InputQueue {
     }
 
     String controls(BooleanSupplier moving, Runnable clearMoves, Consumer<String> print) {
-        activateObserved();
+        return controls(moving, clearMoves, print, null);
+    }
+
+    String controls(BooleanSupplier moving, Runnable clearMoves, Consumer<String> print, EventJournal journal) {
         if (!blocks.isEmpty()) {
             var newest = blocks.getLast();
-            if (newest.submission == foreground && newest.listener == null && newest.onlyClearsListeners) {
+            if (newest.submission == foreground && newest.entry() && newest.onlyClearsListeners && pending.isEmpty()) {
                 listeners.clear();
                 blocks.removeLast();
                 forgetForeground();
@@ -545,15 +609,20 @@ final class InputQueue {
                 return "end";
             }
         }
-        var boundary = new Boundary();
-        var order = new ArrayList<>(blocks);
-        order.sort(Comparator.comparingLong((Block b) -> b.group).reversed()
-            .thenComparingLong(b -> b.listener == null ? 0 : b.listener.order));
+        var boundary = new Boundary(journal);
         do {
             boundary.revisit = false;
+            boundary.visited.clear();
+            var prepared = new HashSet<Submission>();
+            if (!pending.isEmpty()) prepareNotifications(null, boundary, moving, clearMoves, print);
+            var order = new ArrayList<>(blocks);
+            order.sort(CONTROL_ORDER);
             for (var block : order) {
-                if (!blocks.contains(block) || boundary.paused.contains(block)) continue;
-                execute(block, boundary, moving, clearMoves, print);
+                if (!blocks.contains(block) || boundary.visited.contains(block)) continue;
+                if (!block.submission.jobs.isEmpty() && prepared.add(block.submission))
+                    prepareNotifications(block.submission, boundary, moving, clearMoves, print);
+                if (!boundary.visited.contains(block)) runSeries(block, boundary, moving, clearMoves, print);
+                if (!pending.isEmpty()) prepareNotifications(null, boundary, moving, clearMoves, print);
             }
         } while (boundary.revisit);
         if (completingForeground != null && !blocks.contains(completingForeground)) {
@@ -566,10 +635,72 @@ final class InputQueue {
         return boundary.end ? "end" : null;
     }
 
+    /**
+     * Advance watched calls whose next instruction can run now. Discover independent completions before
+     * dispatching their handlers together with game observations, in registration order. If one watched
+     * call itself observes another, its handler gets the same opportunity before its own scope exits.
+     * A new submission still executes its controls before any unrelated retained submission.
+     */
+    private void prepareNotifications(Submission submission, Boundary boundary, BooleanSupplier moving,
+                                      Runnable clearMoves, Consumer<String> print) {
+        while (true) {
+            var watched = new HashSet<String>();
+            for (var listener : listeners)
+                if (!listener.handling && listener.origin.resolved_id != null) watched.add(listener.origin.resolved_id);
+            var due = new HashMap<String,Block>();
+            for (var block : blocks) {
+                if (!block.asyncRoot() || submission != null && block.submission != submission
+                        || boundary.visited.contains(block) || boundary.paused.contains(block)
+                        || !watched.contains(block.asyncId)) continue;
+                var head = block.current().head();
+                if (head == null || head.ticks == 0 && !(head.waitMouse && moving.getAsBoolean()))
+                    due.put(block.asyncId, block);
+            }
+            var blocked = new HashSet<Block>();
+            for (var listener : listeners)
+                if (!listener.handling && due.containsKey(listener.origin.resolved_id)) blocked.add(listener.owner.block);
+            var handlers = new ArrayList<>(pending);
+            for (var block : blocks)
+                if (block.listener != null && !boundary.visited.contains(block)
+                        && due.containsKey(block.listener.owner.block.asyncId)) handlers.add(block);
+            for (var handler : handlers) blocked.add(handler.listener.owner.block);
+
+            var ready = due.values().stream().filter(b -> !blocked.contains(b))
+                .sorted(Comparator.comparingLong(b -> b.id)).toList();
+            if (!ready.isEmpty()) {
+                for (var block : ready) runSeries(block, boundary, moving, clearMoves, print);
+                continue;
+            }
+            if (handlers.isEmpty()) return;
+            activateObserved();
+            handlers.sort(CONTROL_ORDER);
+            for (var handler : handlers) runSeries(handler, boundary, moving, clearMoves, print);
+        }
+    }
+
+    // Child startup and a registration for an already available result yield directly to that child or
+    // handler. Keep these continuations on the heap, including chains of late registrations and RETURNs.
+    private void runSeries(Block first, Boundary boundary, BooleanSupplier moving, Runnable clearMoves,
+                           Consumer<String> print) {
+        boundary.work.add(first);
+        while (!boundary.work.isEmpty()) {
+            var block = boundary.work.removeFirst();
+            boundary.visited.add(block);
+            if (blocks.contains(block) && !boundary.paused.contains(block))
+                execute(block, boundary, moving, clearMoves, print);
+        }
+    }
+
     private static final class Boundary {
+        final EventJournal journal;
+        final ArrayDeque<Block> work = new ArrayDeque<>();
+        final Set<Block> visited = new HashSet<>();
+
         final Set<Block> paused = new HashSet<>();
         final Set<Frame> deferExit = new HashSet<>();
         boolean end, revisit;
+
+        Boundary(EventJournal journal) { this.journal = journal; }
 
         void pause(Block block) {
             paused.add(block);
@@ -594,7 +725,7 @@ final class InputQueue {
             var run = frame.head();
             if (run == null) {
                 // The natural END of the entry keeps observed handlers, so it cannot cancel a PAUSE.
-                if (frame.parent != null && boundary.deferExit.contains(frame)) return;
+                if ((frame.parent != null || block.asyncRoot()) && boundary.deferExit.contains(frame)) return;
                 if (!leave(block, frame, false, null, boundary)) return;
                 continue;
             }
@@ -623,8 +754,14 @@ final class InputQueue {
                         exit.parent.next();
                         exit.parent.lastLine = run.line;
                     }
-                } else if (run.call != null) enter(block, frame, run);
-                else if (run.returned) {
+                } else if (run.call != null) {
+                    var child = enter(block, frame, run);
+                    if (child != null) {
+                        boundary.work.addFirst(block);
+                        boundary.work.addFirst(child);
+                        return;
+                    }
+                } else if (run.returned) {
                     var value = run.values.expr() == null ? null : ScriptValues.evaluate(run.values.expr(), frame.scope);
                     unwindTo(block, exit);
                     if (block.listener != null && exit.kind == FrameKind.ROOT) {
@@ -639,12 +776,23 @@ final class InputQueue {
                     print.accept(ScriptValues.format(run.values.format(), run.values.evaluateArgs(frame.scope)));
                 } else if (run.event != null) {
                     frame.registeredListener = true;
-                    listeners.add(new Listener(++lastRegistration, frame, run));
+                    String id = null;
+                    if (run.event.equals("Resolved")) {
+                        id = ScriptValues.string(ScriptValues.evaluate(run.values.expr(), frame.scope));
+                        if (!block.submission.jobs.containsKey(id))
+                            throw new IllegalArgumentException("unknown or canceled async call ID");
+                    }
+                    var listener = new Listener(++lastRegistration, frame, run, id);
+                    listeners.add(listener);
+                    if (id != null && block.submission.jobs.get(id) != null) {
+                        deliverLate(listener, block.submission.jobs.get(id), boundary);
+                        return;
+                    }
                 } else if (run.clearListeners) listeners.clear();
                 else if (run.screenshot != null) screenshots.add(run.screenshot);
                 else if (run.pause) {
                     boundary.pause(block);
-                    if (frame.head() == null && block.frames.size() == 1) expireListeners(frame);
+                    if (frame.head() == null && block.frames.size() == 1 && !block.asyncRoot()) expireListeners(frame);
                     return;
                 } else if (run.clear) {
                     clearBefore(block, boundary);
@@ -708,24 +856,24 @@ final class InputQueue {
     }
 
     private void clearBefore(Block block, Boundary boundary) {
-        boolean removedForeground = false, removedEntry = false, removedCompletion = false;
+        boolean removedDetached = false, removedEntry = false, removedCompletion = false;
         for (var older : List.copyOf(blocks)) {
             if (older == block) break;
             if (older == completingForeground) removedCompletion = true;
             if (older.submission == foreground) {
-                removedForeground = true;
-                if (older.listener == null) removedEntry = true;
+                if (older.detached) removedDetached = true;
+                if (older.entry()) removedEntry = true;
             }
             boundary.paused.remove(older);
             removeBlock(older);
         }
         if (removedCompletion || removedEntry ||
-                (removedForeground && blocks.stream().noneMatch(b -> b.submission == foreground))) {
+                (removedDetached && completingForeground == null && !hasDetachedForeground())) {
             completingForeground = block;
         }
     }
 
-    private void enter(Block block, Frame parent, Run run) {
+    private Block enter(Block block, Frame parent, Run run) {
         var stack = parent.stack == null ? new ArrayList<Call>() : new ArrayList<>(parent.stack);
         var call = new Call(++lastCall, run.call, run.line, run.file);
         stack.add(call);
@@ -741,8 +889,19 @@ final class InputQueue {
         var arguments = run.values.evaluateArgs(parent.scope);
         var params = block.submission.params.get(run.call);
         for (int i = 0; i < arguments.size(); ++i) scope.declare(params.get(i), arguments.get(i), false);
-        block.frames.push(new Frame(block, parent, FrameKind.FUNCTION, List.copyOf(stack),
-            block.submission.functions.get(run.call), scope, destination));
+        var body = block.submission.functions.get(run.call);
+        if (run.async()) {
+            var id = asyncIdPrefix + call.id;
+            if (destination != null) destination.write.accept(new JsonPrimitive(id));
+            var child = new Block(block.submission, null, null, body, scope, id, List.copyOf(stack));
+            child.id = ++lastId;
+            child.group = ++lastGroup;
+            block.submission.jobs.put(id, null);
+            blocks.add(child);
+            return child;
+        }
+        block.frames.push(new Frame(block, parent, FrameKind.FUNCTION, List.copyOf(stack), body, scope, destination));
+        return null;
     }
 
     /** RETURN in a handler targets its registration, even when the owner is currently in a child call. */
@@ -751,8 +910,10 @@ final class InputQueue {
         if (block.detached || !blocks.contains(owner.block)) {
             if (!block.detached && owner.parent == null) cancelChildren(owner);
             removeBlock(block);
-            if (block.submission == foreground && completingForeground == null) {
-                if (owner.parent == null) returnValue = value;
+            boolean returnsFromEntry = owner.block.asyncId == null;
+            if (block.submission == foreground && completingForeground == null &&
+                    (returnsFromEntry || (block.detached && !hasDetachedForeground()))) {
+                if (returnsFromEntry && owner.parent == null) returnValue = value;
                 forgetForeground();
                 boundary.end = true;
             }
@@ -777,8 +938,15 @@ final class InputQueue {
             }
             return true;
         }
-        if (explicit && frame.registeredListener) cancelChildren(frame);
+        if ((explicit || block.asyncRoot()) && frame.registeredListener) cancelChildren(frame);
         expireListeners(frame);
+        if (block.asyncRoot()) {
+            var result = value == null ? JsonNull.INSTANCE : value.deepCopy();
+            block.submission.jobs.put(block.asyncId, result);
+            observe("Resolved", block.asyncId, resultFields(block.asyncId, result), boundary.journal);
+            removeBlock(block);
+            return false;
+        }
         removeBlock(block);
         if (block.legacyFinal != null) {
             persistent.clear();
@@ -788,7 +956,7 @@ final class InputQueue {
         if (block.listener != null) {
             if (!block.detached || completingForeground != null) return false;
             // Respawn removed the entry. Finish the request when its remaining death handlers finish.
-            if (blocks.stream().anyMatch(b -> b.submission == foreground)) return false;
+            if (hasDetachedForeground()) return false;
         }
         returnValue = value;
         forgetForeground();
@@ -820,7 +988,14 @@ final class InputQueue {
     private void removeBlock(Block block) {
         blocks.remove(block);
         listeners.removeIf(l -> l.owner.block == block);
-        if (block.listener != null) block.listener.handling = false;
+        if (block.asyncRoot() && block.submission.jobs.get(block.asyncId) == null) {
+            block.submission.jobs.remove(block.asyncId);
+            listeners.removeIf(l -> block.asyncId.equals(l.origin.resolved_id));
+        }
+        if (block.listener != null) {
+            if (block.listener.origin.resolved_id != null) listeners.remove(block.listener);
+            else block.listener.handling = false;
+        }
     }
 
     private ValueFailure fail(Frame frame, Run run, RuntimeException error) {
@@ -955,7 +1130,7 @@ final class InputQueue {
             if (!scope.local()) break;
         }
         calls.add(new ActiveCall(block.id, frame.stack, lastLine, next == null ? "END" : next.source,
-            next == null ? null : next.line));
+            next == null ? null : next.line, block.asyncId));
     }
 
     List<Entry> inspect() {
@@ -973,7 +1148,7 @@ final class InputQueue {
                 String remaining = run.ticks == 0 || (run.values.delay() && (i != frame.pc || !frame.waitStarted))
                     ? null : Long.toUnsignedString(i == frame.pc ? frame.remaining : run.ticks);
                 rows.add(new Entry(block.id, run.line, run.file, run.source, remaining,
-                    block.listener == null ? null : block.listener.origin, frame.stack));
+                    block.listener == null ? null : block.listener.origin, frame.stack, block.asyncId));
             }
         }
     }

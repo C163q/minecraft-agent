@@ -438,7 +438,7 @@ public final class Playback {
         try {
             var request = active;
             boundary = queue.controls(mouse::pending, mouse::clearMoves,
-                request == null ? ignored -> {} : request::print);
+                request == null ? ignored -> {} : request::print, request == null ? null : request.events);
             var value = queue.takeReturnValue();
             if (request != null && value != null) request.returnValue = value;
         } catch (InputQueue.ValueFailure failure) {
