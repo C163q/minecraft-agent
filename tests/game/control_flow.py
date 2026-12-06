@@ -175,7 +175,7 @@ def exercise_flow(work, log, play, rpc, inspect):
         """.replace("JUMP", jump), 1, "flow-owner-" + jump.lower())
         assert interrupted["pause_reason"] == "pause" and interrupted["stdout"] == "hit 1\nowner\n", interrupted
         assert interrupted["events"][0]["event"] == "HpLost" and inspect()["listeners"], interrupted
-        resumed = run("BEGIN\nWait(1)\nEND", 0)
+        resumed = run("BEGIN\nWait(1)\nEND", 1)
         assert resumed["stdout"] == "resumed 1\noutside\n" and not inspect()["listeners"], resumed
 
     hurt()
@@ -205,7 +205,7 @@ def exercise_flow(work, log, play, rpc, inspect):
     """, 1)
     assert first["pause_reason"] == "pause" and first["stdout"] == "owner\n", first
     assert len(inspect()["listeners"]) == 2
-    resumed = run("BEGIN\nWait(1)\nEND", 0)
+    resumed = run("BEGIN\nWait(1)\nEND", 1)
     assert resumed["stdout"] == "resumed handler\nowner returned 7\n", resumed
     run("BEGIN\nCLEAR\nEND", 0)
 

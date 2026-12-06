@@ -6,6 +6,23 @@ import time
 from pause_binding import assert_saved_pause_key, observer_input
 
 
+def assert_stopped_input(work, log, inspect, expected):
+    offset = len(log.read_text())
+    marker = work / "measure-world"
+    marker.touch()
+    try:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            assert inspect() == expected
+            measurements = re.findall(r"AGENT_WORLD (true|false) (\d+)", log.read_text()[offset:])
+            if len(measurements) >= 3:
+                break
+            time.sleep(.05)
+        assert len(measurements) >= 3 and len(set(measurements)) == 1 and measurements[0][0] == "true", measurements
+    finally:
+        marker.unlink()
+
+
 def mouse_state(work, command):
     observer_input(work, command)
     return tuple(map(float, (work / "mouse-state").read_text().split()))

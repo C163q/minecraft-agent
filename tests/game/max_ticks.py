@@ -1,7 +1,7 @@
 """Exercise the per-call tick budget over the public MCP and native pause path."""
-import re
 import time
 
+from pause import assert_stopped_input
 from pause_binding import observer_input
 
 
@@ -26,20 +26,7 @@ def exercise_max_ticks(work, log, play, rpc, block, inspect):
     assert state["pause_reason"] == "max_ticks" and state["held"] == {
         "keys": {"j": "persistent"}, "buttons": {"middle": "persistent"}}, state
     assert state["queue"]["entries"][0]["remaining_ticks"] == "2", state
-    offset = len(log.read_text())
-    marker = work / "measure-world"
-    marker.touch()
-    try:
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            assert inspect() == state
-            measurements = re.findall(r"AGENT_WORLD (true|false) (\d+)", log.read_text()[offset:])
-            if len(measurements) >= 3:
-                break
-            time.sleep(.05)
-        assert len(measurements) >= 3 and len(set(measurements)) == 1 and measurements[0][0] == "true", measurements
-    finally:
-        marker.unlink()
+    assert_stopped_input(work, log, inspect, state)
     invalid = rpc("tools/call", {"name": "input_script", "arguments": dict(block("CLEAR"), max_ticks=0)})
     assert invalid.get("isError") and "max_ticks" in invalid["content"][0]["text"] and inspect() == state
 

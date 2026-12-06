@@ -784,12 +784,15 @@ final class InputQueue {
             persistent.clear();
             persistent.addAll(block.legacyFinal);
         }
-        if (block.listener != null) boundary.end = true;
-        else if (foreground == block.submission) {
-            returnValue = value;
-            forgetForeground();
-            boundary.end = true;
+        if (block.submission != foreground) return false;
+        if (block.listener != null) {
+            if (!block.detached || completingForeground != null) return false;
+            // Respawn removed the entry. Finish the request when its remaining death handlers finish.
+            if (blocks.stream().anyMatch(b -> b.submission == foreground)) return false;
         }
+        returnValue = value;
+        forgetForeground();
+        boundary.end = true;
         return false;
     }
 

@@ -102,7 +102,7 @@ def exercise_action_events(work, log, play, rpc, block, inspect):
     assert previous["block"] < current["block"] and current["line"] == 2, result
     top, bottom = server()[:2], server(lower=True)[:2]
     assert top == bottom == (door, "true"), (top, bottom, result)
-    assert payloads(send(["CLEAR_LISTENERS", "Wait(2)"], 0), []) == []
+    assert payloads(send(["CLEAR_LISTENERS", "Wait(2)"], 2), []) == []
     send(["CLEAR", "Wait(4)"], 4)
 
     result = play({"script": dedent("""\
@@ -172,7 +172,7 @@ def exercise_action_events(work, log, play, rpc, block, inspect):
 
     setup("chest", "minecraft:chest")
     result = send(["CLEAR", *handler("BlockInteracted", "Wait(5)"), *handler("ScreenOpened", "Wait(5)"),
-                   "Mouse(right)", "Wait(20)"], image="action-chest")
+                   "Mouse(right)", "Wait(20)"], ticks=21, image="action-chest")
     observed = {event["event"]: event for event in result["events"]}
     assert len(result["events"]) == len(observed) == 2, result
     chest = {"id": "minecraft:chest", "facing": "north", "type": "single", "waterlogged": False}

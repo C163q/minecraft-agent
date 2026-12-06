@@ -222,7 +222,7 @@ public final class InputQueueTest {
             equal(null, controls());
             equal(Set.of("s"), queue.input().held());
             queue.advance();
-            equal(pending == 1 ? "end" : "pause", controls());
+            equal(pending == 1 ? null : "pause", controls());
         }
     }
 
@@ -247,7 +247,7 @@ public final class InputQueueTest {
         equal(4, queue.inspect().size());
         tick("a", "w", "s");
         equal(Set.of("w"), queue.persistent());
-        equal("end", controls());
+        equal(null, controls());
         equal(2L, queue.listeners().stream().filter(l -> l.state().equals("ready")).count());
     }
 
@@ -276,6 +276,39 @@ public final class InputQueueTest {
         equal("end", controls());
         equal(old, queue.inspect());
         equal("pause", controls());
+    }
+
+    void handlerEndContinuesWaitingAndCanTriggerAgain() {
+        var output = new java.util.ArrayList<String>();
+        program("", listener("Hurt"), listener("Hurt", print(4, "[\"lit\",\"hurt\"]")),
+            "{\"line\":6,\"ticks\":\"10\",\"held\":[]}");
+        for (int i = 1; i <= 10; ++i) {
+            tick();
+            if (i == 3 || i == 7) equal(true, queue.observe("Hurt") > 0);
+            equal(i == 10 ? "end" : null, controls(output));
+        }
+        equal(List.of("hurt\n", "hurt\n"), output);
+    }
+
+    void resumedHandlerEndDoesNotStopNewSubmission() {
+        program("", listener("Hurt", PAUSE), "{\"line\":6,\"ticks\":\"10\",\"held\":[]}");
+        for (int i = 0; i < 3; ++i) tick();
+        queue.observe("Hurt");
+        equal("pause", controls());
+        equal("Hurt", queue.pauseListeners().getFirst().event());
+        submit("Wait 7");
+        for (int i = 0; i < 7; ++i) tick();
+        equal("end", controls());
+        equal(List.of(), queue.inspect());
+    }
+
+    void detachedDeathHandlersFinishOriginalRequestTogether() {
+        program("", listener("Death"), listener("Death", ACTION), ACTION);
+        equal(null, controls());
+        queue.retainObservation(queue.observe("Death"));
+        tick("s");
+        equal("end", controls());
+        equal(null, controls());
     }
 
     void onlyThisDeathsHandlersCrossDimensions() {
@@ -447,7 +480,7 @@ public final class InputQueueTest {
         queue.advance();
         queue.observe("Hurt");
         queue.observe("HpLost");
-        equal("end", controls(output)); // Outer handler's own END stops playback.
+        equal(null, controls(output));
         equal(List.of("1\n", "outer\n", "2\n"), output);
         equal(List.of("HpLost", "Hurt"), queue.listeners().stream().map(InputQueue.ListenerState::event).toList());
         equal(List.of("ready", "ready"), queue.listeners().stream().map(InputQueue.ListenerState::state).toList());
@@ -507,7 +540,7 @@ public final class InputQueueTest {
         equal("detached", queue.takeReturnValue().getAsString());
         equal(List.of(5), queue.inspect().stream().map(InputQueue.Entry::line).toList());
         tick("s");
-        equal("end", controls());
+        equal(null, controls()); // Its sibling already returned from the original entry.
     }
 
     void observedMutationChangesTheNextWhileConditionButKeepsSelectedBranch() {
@@ -523,7 +556,7 @@ public final class InputQueueTest {
         equal("pause", controls());
         queue.observe("Hurt");
         var output = new java.util.ArrayList<String>();
-        equal("end", controls(output));
+        equal(null, controls(output));
         equal(List.of("selected\n"), output);
         tick("s");
         equal("end", controls(output));
@@ -960,7 +993,7 @@ public final class InputQueueTest {
         equal(List.of("ScreenOpened", "Hurt"), stopped.entries().stream().map(EventJournal.Entry::event).toList());
         equal(owner, stopped.entries().getFirst().listeners().getFirst().block());
         tick("s");
-        equal("end", controls());
+        equal(null, controls());
 
         // A delivery after the cutoff still dispatches its listener.
         equal(true, queue.observe("ScreenOpened", null, firstWindow) > 0);
@@ -1003,7 +1036,7 @@ public final class InputQueueTest {
             fields.addProperty("x", i);
             equal(true, queue.observe("BlockBroken", fields, journal) > 0);
             tick("s");
-            equal("end", controls());
+            equal(i == 35 ? "end" : null, controls());
         }
         var frame = new Playback.Observation(36, "paused", "end", List.of(), journal.seal(), null, null);
         var reply = JsonParser.parseString(GameBridge.playReply(frame)).getAsJsonObject();
@@ -1247,10 +1280,10 @@ public final class InputQueueTest {
         tick();
         equal("3", queue.inspect().getFirst().remaining_ticks());
         queue.observe("HpLost");
-        equal("end", controls()); // The first listener naturally finished at the last tick.
+        equal(null, controls()); // The first listener naturally finished at the last tick.
         tick();
         equal("2", queue.inspect().getFirst().remaining_ticks());
-        equal("end", controls()); // The second listener finishes without shortening the wait.
+        equal(null, controls()); // The second listener finishes without shortening the wait.
         tick();
         tick();
         tick("w");
@@ -1353,7 +1386,7 @@ public final class InputQueueTest {
         equal(null, queue.takeReturnValue());
         tick("s");
         var log = new StringBuilder();
-        equal("end", queue.controls(() -> false, () -> {}, log::append));
+        equal(null, queue.controls(() -> false, () -> {}, log::append));
         equal("kept Hurt\n", log.toString());
     }
 
@@ -1381,6 +1414,9 @@ public final class InputQueueTest {
     }
 
     public static void main(String[] args) {
+        new InputQueueTest().handlerEndContinuesWaitingAndCanTriggerAgain();
+        new InputQueueTest().resumedHandlerEndDoesNotStopNewSubmission();
+        new InputQueueTest().detachedDeathHandlersFinishOriginalRequestTogether();
         new InputQueueTest().branchSelectionAndLoopSnapshotSurvivePause();
         new InputQueueTest().lastTickListenerPauseDefersLoopExit();
         new InputQueueTest().loopListenerReturnTargetsRegisteringCall();

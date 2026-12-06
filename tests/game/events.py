@@ -2,6 +2,8 @@
 import json
 from textwrap import dedent
 
+from pause import assert_stopped_input
+
 
 def exercise_events(work, log, play, rpc, block, inspect, codex_env=None):
     def send(lines, ticks=None, name="event-status", image=False, **options):
@@ -68,6 +70,25 @@ def exercise_events(work, log, play, rpc, block, inspect, codex_env=None):
     result = send(both, 1, max_ticks=1)
     assert [o["line"] for o in result["pause_listeners"]] == [2, 6], result
     assert result["events"] == [{"event": "HpLost", "listeners": result["pause_listeners"]}], result
+
+    for body in [[], ['Print("hurt")']]:
+        send(["CLEAR"], 0)
+        hit("micro")
+        result = send([*handler("Hurt", *body), "Wait(10)"], 10)
+        assert result["pause_reason"] == "end" and not origins(result), result
+        assert [event["event"] for event in result["events"]] == ["Hurt"], result
+        assert result.get("stdout") == ("hurt\n" if body else None), result
+
+    hit("micro")
+    stopped = send([*handler("Hurt", "PAUSE"), "Wait(10)"], name="hurt-listener-pause", image=True)
+    assert stopped["pause_reason"] == "pause" and origins(stopped) == ["Hurt"], stopped
+    remaining = 10 - stopped["ticks"]
+    assert 0 < remaining < 10, stopped
+    state = inspect()
+    assert state["queue"]["entries"][0]["remaining_ticks"] == str(remaining), state
+    assert_stopped_input(work, log, inspect, state)
+    resumed = send([f"Wait({remaining})"], remaining)
+    assert resumed["pause_reason"] == "end" and inspect()["queue"]["total"] == 0, resumed
 
     for mode, event, expected, server_result in [
             ("micro", "HpLost", True, "micro true"),
