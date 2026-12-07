@@ -119,8 +119,11 @@ fn both_sources_produce_the_same_sequence() {
 
 #[test]
 fn published_examples_match_the_documented_held_keys() {
+    let (timing_examples, _) = include_str!("../docs/input-script/timing.md")
+        .split_once("\n## 显式保存截图\n")
+        .unwrap();
     let references = [
-        include_str!("../docs/input-script/timing.md"),
+        timing_examples,
         include_str!("../docs/input-script/keyboard.md"),
     ];
     let examples: Vec<_> = references
@@ -218,6 +221,45 @@ fn explicit_screenshot_is_zero_ticks_and_accepts_quoted_paths() {
         Script::parse("BEGIN\nScreenShot(\"dir//hit (1).png\") PAUSE // stop\nEND").unwrap();
     assert_eq!(Keyboard::default().play(&script).count(), 0);
     assert!(Script::parse("BEGIN\nPAUSE ScreenShot(\"hit.png\")\nEND").is_err());
+}
+
+#[test]
+fn recording_commands_check_arity_line_boundaries_and_variable_scope() {
+    let script = Script::parse(
+        "BEGIN\nLET $i = 3\nBeginRecord(\"run-\" + Str($i) + \".png\") PAUSE\nEndRecord PAUSE\nEND",
+    )
+    .unwrap();
+    assert_eq!(
+        script
+            .compile(Default::default())
+            .runs
+            .iter()
+            .map(|run| (run.line, run.ticks, run.pause))
+            .collect::<Vec<_>>(),
+        [
+            (2, 0, false),
+            (3, 0, false),
+            (3, 0, true),
+            (4, 0, false),
+            (4, 0, true)
+        ]
+    );
+
+    for command in [
+        "BeginRecord()",
+        "BeginRecord(\"out.png\", 1, 2)",
+        "BeginRecord(\"out.png\") Wait(1)",
+        "BeginRecord(\"out.png\", $missing)",
+        "EndRecord()",
+        "EndRecord Wait(1)",
+        "ScreenShot($missing)",
+        "ScreenShot(\"out.png\", 1)",
+        "ScreenShot(Str())",
+        "ScreenShot(Str(1, 2))",
+    ] {
+        let source = format!("BEGIN\n{command}\nEND");
+        assert_eq!(Script::parse(&source).unwrap_err().line, 2, "{command}");
+    }
 }
 
 #[test]

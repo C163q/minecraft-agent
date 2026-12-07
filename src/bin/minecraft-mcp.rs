@@ -101,6 +101,14 @@ fn run_location(run: &KeyRun) -> String {
 
 fn check_game_support(program: &DispatchProgram, hello: &Value) -> Result<bool> {
     let runs = program_runs(program);
+    if (hello["input_recording"] != true || hello["pause_queue"] != true)
+        && let Some(run) = runs
+            .clone()
+            .find(|run| run.record_op.is_some() || run.has_recording_expression)
+    {
+        let location = run_location(run);
+        return Err(format!("{location}: this input script requires an updated Fabric mod with input_recording and pause_queue").into());
+    }
     if (hello["input_async"] != true || hello["pause_queue"] != true)
         && let Some(run) = runs.clone().find(|run| {
             matches!(run.control, Some(FunctionControl::AsyncCall(_)))
@@ -226,7 +234,7 @@ fn input_snapshot(call: &Mutex<Call>) -> Result<Value> {
     Ok(state)
 }
 
-fn encode_runs(runs: Vec<KeyRun>, queue_supported: bool) -> Result<Vec<Value>> {
+fn encode_runs(runs: Vec<KeyRun>, queue_supported: bool, cwd: &Path) -> Result<Vec<Value>> {
     runs.into_iter()
         .map(|r| -> Result<Value> {
             let mut run = json!({
@@ -246,16 +254,22 @@ fn encode_runs(runs: Vec<KeyRun>, queue_supported: bool) -> Result<Vec<Value>> {
             }
             if let Some((event, body)) = r.handler {
                 run["event"] = json!(event);
-                run["body"] = Value::Array(encode_runs(body, queue_supported)?);
+                run["body"] = Value::Array(encode_runs(body, queue_supported, cwd)?);
             }
             if let Some(flow) = r.flow {
-                run["flow"] = encode_flow(flow, queue_supported)?;
+                run["flow"] = encode_flow(flow, queue_supported, cwd)?;
             }
             if r.clear_listeners {
                 run["clear_listeners"] = json!(true);
             }
             if let Some(path) = r.screenshot {
                 run["screenshot"] = json!(std::path::absolute(path)?);
+            }
+            if let Some(operation) = r.record_op {
+                run["record_op"] = json!(operation);
+                if operation != "end" {
+                    run["cwd"] = json!(cwd);
+                }
             }
             match r.control {
                 Some(FunctionControl::Call(name)) => run["call"] = json!(name),
@@ -271,7 +285,7 @@ fn encode_runs(runs: Vec<KeyRun>, queue_supported: bool) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn encode_flow(flow: FlowRun, queue_supported: bool) -> Result<Value> {
+fn encode_flow(flow: FlowRun, queue_supported: bool, cwd: &Path) -> Result<Value> {
     let flow = match flow {
         FlowRun::If(branches) => {
             let branches = branches
@@ -281,7 +295,7 @@ fn encode_flow(flow: FlowRun, queue_supported: bool) -> Result<Value> {
                     if let Some(condition) = branch.condition {
                         wire["expr"] = condition;
                     }
-                    wire["body"] = Value::Array(encode_runs(branch.body, queue_supported)?);
+                    wire["body"] = Value::Array(encode_runs(branch.body, queue_supported, cwd)?);
                     Ok(wire)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -292,7 +306,7 @@ fn encode_flow(flow: FlowRun, queue_supported: bool) -> Result<Value> {
         FlowRun::While { condition, body } => {
             let mut wire = json!({"op":"while"});
             wire["expr"] = condition;
-            wire["body"] = Value::Array(encode_runs(body, queue_supported)?);
+            wire["body"] = Value::Array(encode_runs(body, queue_supported, cwd)?);
             wire
         }
         FlowRun::For {
@@ -302,7 +316,7 @@ fn encode_flow(flow: FlowRun, queue_supported: bool) -> Result<Value> {
         } => {
             let mut wire = json!({"op":"for","name":name});
             wire["expr"] = expression;
-            wire["body"] = Value::Array(encode_runs(body, queue_supported)?);
+            wire["body"] = Value::Array(encode_runs(body, queue_supported, cwd)?);
             wire
         }
         FlowRun::Break => json!({"op":"break"}),
@@ -311,13 +325,18 @@ fn encode_flow(flow: FlowRun, queue_supported: bool) -> Result<Value> {
     Ok(flow)
 }
 
-fn encode_program(program: DispatchProgram, hello: &Value, max_speed: f64) -> Result<Value> {
+fn encode_program(
+    program: DispatchProgram,
+    hello: &Value,
+    max_speed: f64,
+    cwd: &Path,
+) -> Result<Value> {
     let uses_functions = check_game_support(&program, hello)?;
     let queue_supported = hello["pause_queue"] == true;
     if !queue_supported && program.runs.iter().any(|r| r.pause) {
         return Err("PAUSE requires the pause_queue Fabric mod update; update the mod and restart Minecraft".into());
     }
-    let runs = encode_runs(program.runs, queue_supported)?;
+    let runs = encode_runs(program.runs, queue_supported, cwd)?;
     let mut request =
         json!({"keys":program.keys,"persistent":program.persistent,"max_speed":max_speed});
     request["runs"] = Value::Array(runs);
@@ -328,7 +347,7 @@ fn encode_program(program: DispatchProgram, hello: &Value, max_speed: f64) -> Re
         let functions = program
             .functions
             .into_iter()
-            .map(|(name, body)| Ok((name, Value::Array(encode_runs(body, queue_supported)?))))
+            .map(|(name, body)| Ok((name, Value::Array(encode_runs(body, queue_supported, cwd)?))))
             .collect::<Result<serde_json::Map<_, _>>>()?;
         request["functions"] = Value::Object(functions);
     }
@@ -339,7 +358,7 @@ fn encode_program(program: DispatchProgram, hello: &Value, max_speed: f64) -> Re
         let checks = program
             .checks
             .into_iter()
-            .map(|body| encode_runs(body, queue_supported).map(Value::Array))
+            .map(|body| encode_runs(body, queue_supported, cwd).map(Value::Array))
             .collect::<Result<Vec<_>>>()?;
         request["checks"] = Value::Array(checks);
     }
@@ -374,7 +393,8 @@ fn play(args: &Value, call: &Mutex<Call>) -> Result<Value> {
         (None, Some(Value::String(file))) => ScriptSource::Path(Path::new(file)),
         _ => return Err("supply exactly one of script or path as a string".into()),
     };
-    let script = source.load(&env::current_dir()?)?;
+    let cwd = env::current_dir()?;
+    let script = source.load(&cwd)?;
     let max_speed = max_mouse_speed()?;
     let (mut reader, hello) = connect_game(call)?;
     if hello["max_ticks"] != true {
@@ -382,7 +402,7 @@ fn play(args: &Value, call: &Mutex<Call>) -> Result<Value> {
     }
     let persistent: BTreeSet<String> = serde_json::from_value(hello["persistent"].clone())?;
     let program = script.compile(persistent);
-    let mut request = encode_program(program, &hello, max_speed)?;
+    let mut request = encode_program(program, &hello, max_speed, &cwd)?;
     request["max_ticks"] = json!(max_ticks);
     if !include_screenshot {
         request["include_screenshot"] = json!(false);
@@ -572,6 +592,10 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encode_program(program: DispatchProgram, hello: &Value, max_speed: f64) -> Result<Value> {
+        super::encode_program(program, hello, max_speed, &env::current_dir()?)
+    }
 
     fn stop_result(reply: &Value, include_screenshot: bool) -> Result<Value> {
         stop_result_from_line(&reply.to_string(), include_screenshot)
@@ -1116,6 +1140,76 @@ mod tests {
             runs[1]["flow"],
             json!({"op":"while","expr":["lit",false],"body":[]})
         );
+    }
+
+    #[test]
+    fn recording_dispatches_zero_tick_commands_with_submission_paths_and_expressions() {
+        let script = Script::parse(
+            "BEGIN\nLET $i = 3\nBeginRecord(\"run-\" + Str($i) + \".png\", $i + 2) PAUSE\nEndRecord\nScreenShot(\"end-\" + Str($i) + \".png\")\nBeginRecord(\"default.png\")\nScreenShot(\"legacy.png\")\nEND",
+        )
+        .unwrap();
+        let hello = json!({"pause_queue":true,"input_values":true,"input_recording":true,"input_events":true});
+        let cwd = Path::new("/submitted/from");
+        let request =
+            super::encode_program(script.compile(Default::default()), &hello, 50., cwd).unwrap();
+        let runs = request["runs"].as_array().unwrap();
+        assert_eq!(runs[1]["record_op"], "begin");
+        assert_eq!(runs[1]["ticks"], "0");
+        assert_eq!(runs[1]["cwd"], json!(cwd));
+        assert_eq!(
+            runs[1]["v"],
+            json!({
+                "expr":["+", ["+", ["lit", "run-"], ["Str", ["var", "i"]]], ["lit", ".png"]],
+                "interval":["+", ["var", "i"], ["num", "2"]]
+            })
+        );
+        assert_eq!(runs[2]["pause"], true);
+        assert_eq!(runs[3]["record_op"], "end");
+        assert_eq!(runs[3]["ticks"], "0");
+        assert!(runs[3].get("v").is_none() && runs[3].get("cwd").is_none());
+        assert_eq!(runs[4]["record_op"], "shot");
+        assert_eq!(runs[4]["ticks"], "0");
+        assert_eq!(runs[4]["cwd"], json!(cwd));
+        assert_eq!(
+            runs[4]["v"]["expr"],
+            json!([
+                "+",
+                ["+", ["lit", "end-"], ["Str", ["var", "i"]]],
+                ["lit", ".png"]
+            ])
+        );
+        assert_eq!(runs[5]["v"], json!({"expr":["lit", "default.png"]}));
+        assert_eq!(
+            runs[6]["screenshot"],
+            json!(env::current_dir().unwrap().join("legacy.png"))
+        );
+        assert!(runs[6].get("record_op").is_none());
+    }
+
+    #[test]
+    fn recording_capability_is_checked_in_calls_flows_and_value_expressions() {
+        let mut hello = json!({"pause_queue":true,"input_values":true,"input_functions":true,"input_control_flow":true,"input_events":true});
+        for source in [
+            "FUNCTION $unused\nBEGIN\nBeginRecord(\"out.png\")\nEND\nBEGIN\nEND",
+            "BEGIN\nIF(Str(1) == \"1\")\nBEGIN\nEND\nEND",
+            "BEGIN\nLET $name = \"out\" + \".png\"\nEND",
+            "BEGIN\nScreenShot((\"out.png\"))\nEND",
+            "BEGIN\nEndRecord\nEND",
+        ] {
+            let script = Script::parse(source).unwrap();
+            hello["input_recording"] = json!(false);
+            let failure =
+                encode_program(script.compile(Default::default()), &hello, 50.).unwrap_err();
+            assert!(failure.to_string().contains("input_recording"), "{failure}");
+            hello["input_recording"] = json!(true);
+            assert!(encode_program(script.compile(Default::default()), &hello, 50.).is_ok());
+        }
+        hello["input_recording"] = json!(false);
+        let legacy = Script::parse(
+            "BEGIN\nLET $a = 1 + 3\nLET $b = 4\nWait($a + $b)\nScreenShot(\"out.png\")\nEND",
+        )
+        .unwrap();
+        assert!(encode_program(legacy.compile(Default::default()), &hello, 50.).is_ok());
     }
 
     #[test]

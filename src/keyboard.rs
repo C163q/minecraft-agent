@@ -107,6 +107,8 @@ pub struct KeyRun {
     pub pause: bool,
     pub handler: Option<(String, Vec<KeyRun>)>,
     pub screenshot: Option<String>,
+    /// Recording operation carried independently of its expression operands.
+    pub record_op: Option<&'static str>,
     pub clear_listeners: bool,
     pub moves: Vec<serde_json::Value>,
     pub buttons: BTreeMap<String, &'static str>,
@@ -124,6 +126,8 @@ pub struct KeyRun {
     pub flow: Option<FlowRun>,
     /// Whether a value operation uses operators or built-ins added with control flow.
     pub has_flow_expression: bool,
+    /// Whether a value operation uses string expressions added with recording.
+    pub has_recording_expression: bool,
 }
 
 #[derive(Debug)]
@@ -254,6 +258,7 @@ fn compile_block(
                 file: row.file.clone(),
                 source: row.input_source.clone(),
                 flow: Some(compile_flow(flow, keys)),
+                has_recording_expression: flow.has_recording_expression(),
                 ..KeyRun::default()
             });
         }
@@ -272,11 +277,17 @@ fn compile_block(
             });
         }
         let statement = row.statement_wire();
+        let recording = row.recording_wire();
         if row.clear_listeners
             || row.screenshot.is_some()
             || row.control.is_some()
             || statement.is_some()
+            || recording.is_some()
         {
+            let (record_op, values) = match recording {
+                Some((operation, operands)) => (Some(operation), operands),
+                None => (None, statement),
+            };
             runs.push(KeyRun {
                 line: row.line,
                 file: row.file.clone(),
@@ -287,8 +298,9 @@ fn compile_block(
                 },
                 clear_listeners: row.clear_listeners,
                 screenshot: row.screenshot.clone(),
+                record_op,
                 control: row.control.clone(),
-                values: statement,
+                values,
                 ..Default::default()
             });
         }
@@ -345,10 +357,11 @@ fn compile_block(
                 ..KeyRun::default()
             });
         }
-        if row.has_flow_expression() {
-            for run in &mut runs[first_run..] {
-                run.has_flow_expression = true;
-            }
+        let has_flow_expression = row.has_flow_expression();
+        let has_recording_expression = row.has_recording_expression();
+        for run in &mut runs[first_run..] {
+            run.has_flow_expression = has_flow_expression;
+            run.has_recording_expression = has_recording_expression;
         }
     }
     runs

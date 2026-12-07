@@ -42,6 +42,17 @@ impl Expr {
         })
     }
 
+    pub(super) fn uses_recording(&self) -> bool {
+        // A '+' without a visible string operand can still use legacy numeric addition.
+        self.nodes().any(|node| {
+            node[0] == "Str"
+                || node[0] == "+"
+                    && node[1..]
+                        .iter()
+                        .any(|operand| operand[0] == "lit" && operand[1].is_string())
+        })
+    }
+
     fn nodes(&self) -> impl Iterator<Item = &[Value]> {
         let mut stack = vec![&self.wire];
         std::iter::from_fn(move || {
@@ -310,7 +321,7 @@ impl<'a> Parser<'a> {
             "null" => return self.node("lit", [], [Value::Null]),
             "true" => return self.node("lit", [], [true.into()]),
             "false" => return self.node("lit", [], [false.into()]),
-            "Floor" | "Ceil" | "Abs" | "Len" => 1,
+            "Floor" | "Ceil" | "Abs" | "Len" | "Str" => 1,
             "Min" | "Max" => 2,
             _ => return Err(format!("unknown value or math function {name:?}")),
         };

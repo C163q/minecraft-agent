@@ -348,18 +348,45 @@ impl ValueStatement {
         }
     }
 
-    fn uses_control_flow(&self) -> bool {
-        let expressions = match self {
-            Self::Assign { target, value, .. } => {
-                if target.uses_control_flow() {
-                    return true;
-                }
-                value.expressions()
-            }
-            Self::Call(args) | Self::Print(_, args) => args,
-            Self::Return(expression) => std::slice::from_ref(expression),
+    fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let (target, expressions) = match self {
+            Self::Assign { target, value, .. } => (Some(target), value.expressions()),
+            Self::Call(args) | Self::Print(_, args) => (None, args.as_slice()),
+            Self::Return(expression) => (None, std::slice::from_ref(expression)),
         };
-        expressions.iter().any(Expr::uses_control_flow)
+        target.into_iter().chain(expressions)
+    }
+}
+
+#[derive(Debug)]
+enum Recording {
+    Begin { path: Expr, interval: Option<Expr> },
+    End,
+    Shot(Expr),
+}
+
+impl Recording {
+    fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        let (path, interval) = match self {
+            Self::Begin { path, interval } => (Some(path), interval.as_ref()),
+            Self::End => (None, None),
+            Self::Shot(path) => (Some(path), None),
+        };
+        path.into_iter().chain(interval)
+    }
+
+    fn wire(&self) -> (&'static str, Option<Value>) {
+        match self {
+            Self::Begin { path, interval } => {
+                let mut values = json!({"expr":path.json()});
+                if let Some(interval) = interval {
+                    values["interval"] = interval.json().clone();
+                }
+                ("begin", Some(values))
+            }
+            Self::End => ("end", None),
+            Self::Shot(path) => ("shot", Some(json!({"expr":path.json()}))),
+        }
     }
 }
 
@@ -380,6 +407,16 @@ pub(crate) enum Flow {
 }
 
 impl Flow {
+    pub(crate) fn has_recording_expression(&self) -> bool {
+        match self {
+            Self::If(branches) => branches
+                .iter()
+                .any(|branch| branch.condition.as_ref().is_some_and(Expr::uses_recording)),
+            Self::While(expression, _) | Self::For(_, expression, _) => expression.uses_recording(),
+            Self::Break | Self::Continue => false,
+        }
+    }
+
     fn bodies(&self) -> impl DoubleEndedIterator<Item = &[Row]> {
         let (branches, body) = match self {
             Self::If(branches) => (branches.as_slice(), None),
@@ -410,6 +447,7 @@ pub(crate) struct Row {
     pub control: Option<FunctionControl>,
     pub file: Option<String>,
     pub flow: Option<Flow>,
+    recording: Option<Recording>,
     statement: Option<ValueStatement>,
     wait_expression: Option<(String, Expr)>,
     input_actions: Vec<InputAction>,
@@ -431,25 +469,37 @@ impl Row {
             || !self.input_actions.is_empty()
             || self.event_binding.is_some()
             || self.resolved_id.is_some()
+            || self.recording.is_some()
+    }
+
+    fn expressions(&self) -> impl Iterator<Item = &Expr> {
+        self.statement
+            .iter()
+            .flat_map(ValueStatement::expressions)
+            .chain(
+                self.wait_expression
+                    .iter()
+                    .map(|(_, expression)| expression),
+            )
+            .chain(&self.resolved_id)
+            .chain(
+                self.input_actions
+                    .iter()
+                    .flat_map(|action| action.args.iter().map(|(_, expression)| expression)),
+            )
+            .chain(self.recording.iter().flat_map(Recording::expressions))
     }
 
     pub(crate) fn has_flow_expression(&self) -> bool {
-        self.statement
-            .as_ref()
-            .is_some_and(ValueStatement::uses_control_flow)
-            || self
-                .wait_expression
-                .as_ref()
-                .is_some_and(|(_, expression)| expression.uses_control_flow())
-            || self
-                .resolved_id
-                .as_ref()
-                .is_some_and(Expr::uses_control_flow)
-            || self
-                .input_actions
-                .iter()
-                .flat_map(|action| &action.args)
-                .any(|(_, expression)| expression.uses_control_flow())
+        self.expressions().any(Expr::uses_control_flow)
+    }
+
+    pub(crate) fn has_recording_expression(&self) -> bool {
+        self.expressions().any(Expr::uses_recording)
+    }
+
+    pub(crate) fn recording_wire(&self) -> Option<(&'static str, Option<Value>)> {
+        self.recording.as_ref().map(Recording::wire)
     }
 
     fn set_file(&mut self, file: &str) {
@@ -580,18 +630,14 @@ impl Row {
             row.clear_listeners = true;
             return Ok(row);
         }
-        if let Some(args) = code.strip_prefix("ScreenShot(") {
-            let (path, rest) = quoted_path(args).ok_or("ScreenShot expects a quoted file path")?;
-            let rest = rest
-                .trim_start()
-                .strip_prefix(')')
-                .ok_or("expected ')' after screenshot path")?;
-            row.pause = !rest.trim().is_empty();
-            if row.pause && !(rest.starts_with(char::is_whitespace) && rest.trim() == "PAUSE") {
-                return Err("ScreenShot may only be followed by PAUSE".into());
-            }
-            row.input_source = format!("ScreenShot({})", serde_json::to_string(&path).unwrap());
-            row.screenshot = Some(path);
+        if code.starts_with("ScreenShot(") || code.starts_with("BeginRecord(") {
+            row.parse_capture(code)?;
+            return Ok(row);
+        }
+        if let Some(rest) = declaration(code, "EndRecord") {
+            row.pause = capture_pause("EndRecord", rest)?;
+            row.input_source = "EndRecord".into();
+            row.recording = Some(Recording::End);
             return Ok(row);
         }
         if code == "CLEAR" {
@@ -687,6 +733,45 @@ impl Row {
         }
         row.input_source = input_source.to_owned();
         Ok(row)
+    }
+
+    fn parse_capture(&mut self, code: &str) -> Result<(), String> {
+        // Preserve the literal screenshot operation for older mods.
+        if let Some(arguments) = code.strip_prefix("ScreenShot(")
+            && let Some((path, rest)) = quoted_string(arguments)
+            && let Some(suffix) = rest.trim_start().strip_prefix(')')
+        {
+            if path.is_empty() || path.contains('\0') {
+                return Err("ScreenShot expects a nonempty file path without NUL".into());
+            }
+            if !suffix.is_empty() && !suffix.starts_with(char::is_whitespace) {
+                return Err("expected whitespace after ScreenShot".into());
+            }
+            self.pause = capture_pause("ScreenShot", suffix)?;
+            self.input_source = format!("ScreenShot({})", serde_json::to_string(&path).unwrap());
+            self.screenshot = Some(path);
+            return Ok(());
+        }
+
+        let (name, arguments, rest) = next_command(code)?;
+        self.pause = capture_pause(name, rest)?;
+        self.input_source = code[..code.len() - rest.len()].trim_end().to_owned();
+        let mut args = expressions::parse_args(arguments)?.into_iter();
+        self.recording = Some(match (name, args.next(), args.next(), args.next()) {
+            ("ScreenShot", Some(path), None, None) => Recording::Shot(path),
+            ("BeginRecord", Some(path), interval, None) => Recording::Begin { path, interval },
+            ("ScreenShot", ..) => return Err("ScreenShot expects a single file path".into()),
+            _ => return Err("BeginRecord expects a file path and an optional interval".into()),
+        });
+        Ok(())
+    }
+}
+
+fn capture_pause(name: &str, suffix: &str) -> Result<bool, String> {
+    match suffix.trim() {
+        "" => Ok(false),
+        "PAUSE" => Ok(true),
+        _ => Err(format!("{name} may only be followed by PAUSE")),
     }
 }
 
@@ -1147,6 +1232,9 @@ fn validate_block<'a>(
             validate(expr, row.line)?;
         }
         for (_, expr) in row.input_actions.iter().flat_map(|action| &action.args) {
+            validate(expr, row.line)?;
+        }
+        for expr in row.recording.iter().flat_map(Recording::expressions) {
             validate(expr, row.line)?;
         }
         match &row.statement {
