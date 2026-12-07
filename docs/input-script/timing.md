@@ -61,6 +61,27 @@ END
 
 ## 显式保存截图
 
-`ScreenShot("hit.png") PAUSE` 在零拍边界暂停，保存确认后的 PNG。开启自动返图时，文件与返回图使用同一份 PNG；传 `include_screenshot=false` 仍保存文件。文件路径为 JSON 双引号字符串，相对路径从提交脚本的 MCP 工作目录解析，父目录须存在。多次写入同一路径时，新的 PNG 完整写入后替换旧文件，适合用同一文件保存最近一次事件画面。
+`ScreenShot("hit.png") PAUSE` 在零拍边界暂停，保存确认后的 PNG。开启自动返图时，文件与返回图使用同一份 PNG；传 `include_screenshot=false` 仍保存文件。路径可以是双引号字符串，也可以是执行时得到字符串的表达式。相对路径从提交脚本的 MCP 工作目录解析，父目录须存在。多次写入同一路径时，新的 PNG 完整写入后替换旧文件，适合用同一文件保存最近一次事件画面。
 
 `ScreenShot("view.png")` 单独一行时，在派发下一拍前等待画面、保存并继续。`PAUSE` 仍须位于行尾。同一行写 `PAUSE ScreenShot("view.png")` 会在整块校验时出错；将截图另起一行则在恢复后执行。
+
+## 按输入拍录制拼图
+
+`BeginRecord(path, interval)` 从当前画面开始录制。`interval` 可省略，默认为 5，接受与 `Wait` 相同范围的正整数。路径和间隔在执行命令时各求值一次，路径规则与 `ScreenShot` 相同。两条录制命令各占零拍，可后接行尾 `PAUSE`。
+
+```text
+BEGIN
+    LET $name = "walk-" + Str(3)
+    BeginRecord($name + ".png")
+    KeyPress(w)
+    Wait(10)
+    KeyRelease(w)
+    EndRecord
+END
+```
+
+本例运行 12 拍，得到的 `walk-3.png` 按顺序标出第 0、5、10、12 拍。每段最多展示 16 帧，录制较长时保留首尾并从中间按时间抽帧。各格显示实际拍号，整图最长边为 2048 像素。单帧原尺寸图可用 `ScreenShot` 保存。
+
+`EndRecord` 保存当前拼图后继续脚本。若工具因暂停、达到 `max_ticks`、执行错误、脚本结束或切换世界而先返回，返回前会自动结束录制。末帧与最近一次采样同拍时只保留一格。`include_screenshot=false` 也会写盘。
+
+函数、异步分支和事件处理块共用当前录制。已经在录制时再次执行 `BeginRecord` 会产生脚本错误。自动结束后，恢复旧提交时遗留的 `EndRecord` 会跳过，即使新提交正在录制也一样。旧提交成功执行新的 `BeginRecord` 后，自己的 `EndRecord` 重新生效。空闲时执行 `EndRecord` 占零拍。
