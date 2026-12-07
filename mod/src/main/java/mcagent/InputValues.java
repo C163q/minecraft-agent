@@ -3,6 +3,7 @@ package mcagent;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -71,6 +72,39 @@ record InputValues(String op, JsonElement target, JsonElement expr, String bindi
     boolean assignment() { return target != null; }
     boolean delay() { return op.equals("wait"); }
     boolean input() { return op.equals("input"); }
+
+    record Capture(Path cwd, JsonElement expr, JsonElement interval) {
+        static Capture read(JsonObject value, JsonElement cwd, boolean recording) {
+            if (cwd == null) throw new IllegalArgumentException("missing capture working directory");
+            Path base = Path.of(ScriptValues.string(cwd));
+            if (!base.isAbsolute()) throw new IllegalArgumentException("expected absolute capture working directory");
+            if (value == null || !value.has("expr")) throw new IllegalArgumentException("missing capture path expression");
+            var fields = recording ? Set.of("expr", "interval") : Set.of("expr");
+            if (!fields.containsAll(value.keySet())) throw new IllegalArgumentException("unexpected capture operands");
+            var capture = new Capture(base, value.get("expr"), value.get("interval"));
+            ScriptValues.constant(capture.expr).ifPresent(capture::resolvePath);
+            if (capture.interval != null) ScriptValues.constant(capture.interval).ifPresent(Capture::intervalTicks);
+            return capture;
+        }
+
+        private Path resolvePath(JsonElement value) {
+            String path = ScriptValues.string(value);
+            if (path.isEmpty()) throw new IllegalArgumentException("expected a nonempty capture path");
+            return cwd.resolve(path);
+        }
+
+        Path path(ScriptValues.Scope scope) {
+            return resolvePath(ScriptValues.evaluate(expr, scope));
+        }
+
+        long interval(ScriptValues.Scope scope) {
+            return interval == null ? 5 : intervalTicks(ScriptValues.evaluate(interval, scope));
+        }
+
+        private static long intervalTicks(JsonElement value) {
+            return ScriptValues.positiveTicks(value, "BeginRecord interval");
+        }
+    }
 
     String declarationName() {
         return declarationName(target);

@@ -2,6 +2,7 @@ package mcagent;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import java.util.List;
 
 public final class ScriptValuesTest {
@@ -41,7 +42,7 @@ public final class ScriptValuesTest {
         fails(() -> ScriptValues.constant(json("[\"+\",[\"var\",\"a\"],[\"/\",[\"num\",\"1\"],[\"num\",\"0\"]]]")), "division by zero");
         fails(() -> ScriptValues.constant(json("[\"+\",[\"lit\",true],[\"num\",\"0\"]]")), "number");
         fails(() -> ScriptValues.constant(json("[\"/\",[\"var\",\"a\"],[\"num\",\"0\"]]")), "division by zero");
-        fails(() -> ScriptValues.constant(json("[\"+\",[\"var\",\"a\"],[\"lit\",\"3\"]]")), "number");
+        fails(() -> ScriptValues.constant(json("[\"+\",[\"var\",\"a\"],[\"lit\",true]]")), "number");
         fails(() -> ScriptValues.constant(json("[\"index\",[\"var\",\"a\"],[\"lit\",false]]")), "index");
     }
 
@@ -185,6 +186,35 @@ public final class ScriptValuesTest {
         fails(() -> ScriptValues.validateFormat("{}", 0), "placeholder");
     }
 
+    private static void stringExpressions() {
+        var scope = new ScriptValues.Scope();
+        check(ScriptValues.evaluate(json("""
+            ["+",["+",["lit","run-"],["Str",["num","3"]]],["lit",".png"]]
+            """), scope).getAsString().equals("run-3.png"));
+        check(ScriptValues.evaluate(json("""
+            ["Str",["object",["html",["lit","<x>"]],["empty",["lit",null]]]]
+            """), scope).getAsString().equals("{\"html\":\"<x>\",\"empty\":null}"));
+        for (String value : List.of("[\"lit\",null]", "[\"lit\",false]", "[\"num\",\"42\"]", "[\"lit\",\"a//b\"]",
+                "[\"array\",[\"object\",[\"c\",[\"lit\",true]]]]")) {
+            var operand = ScriptValues.evaluate(json(value), scope);
+            String converted = ScriptValues.evaluate(json("[\"Str\"," + value + "]"), scope).getAsString();
+            check((converted + "\n").equals(ScriptValues.format("{}", List.of(operand))));
+        }
+        scope.declare("n", json("1"), false);
+        var mixed = json("[\"+\",[\"lit\",\"run-\"],[\"var\",\"n\"]]");
+        check(ScriptValues.constant(mixed).isEmpty());
+        fails(() -> ScriptValues.evaluate(mixed, scope), "two numbers or two strings");
+        fails(() -> ScriptValues.constant(json("[\"+\",[\"lit\",\"run-\"],[\"num\",\"1\"]]")), "two numbers or two strings");
+    }
+
+    private static void stringResultsRespectSizeLimit() {
+        var scope = new ScriptValues.Scope();
+        scope.declare("text", new JsonPrimitive("a".repeat(1 << 20)), false);
+        check(ScriptValues.evaluate(json("[\"Str\",[\"var\",\"text\"]]"), scope).getAsString().length() == 1 << 20);
+        fails(() -> ScriptValues.evaluate(json("[\"+\",[\"var\",\"text\"],[\"lit\",\"b\"]]"), scope), "string exceeds");
+        fails(() -> ScriptValues.evaluate(json("[\"Str\",[\"array\",[\"var\",\"text\"]]]"), scope), "string exceeds");
+    }
+
     private static void resolvedListenerOperands() {
         var target = json("""
             {"expr":["index",["var","jobs"],["num","0"]],"bind":"hit"}
@@ -202,6 +232,8 @@ public final class ScriptValuesTest {
     }
 
     public static void main(String[] args) {
+        stringExpressions();
+        stringResultsRespectSizeLimit();
         resolvedListenerOperands();
         numbers();
         comparisons();

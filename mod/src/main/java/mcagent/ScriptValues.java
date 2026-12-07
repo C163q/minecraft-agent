@@ -1,10 +1,15 @@
 package mcagent;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonWriter;
+import java.io.Writer;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
@@ -26,6 +31,8 @@ final class ScriptValues {
     private static final int MAX_DECIMAL = 4096;
     private static final BigInteger MAX_WAIT = BigInteger.ONE.shiftLeft(Long.SIZE).subtract(BigInteger.ONE);
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Gson DISPLAY_JSON = new GsonBuilder().disableHtmlEscaping().serializeNulls()
+        .setStrictness(Strictness.LENIENT).create();
 
     static final class Failure extends IllegalArgumentException {
         Failure(String message) { super(message); }
@@ -253,7 +260,18 @@ final class ScriptValues {
                     yield operator.equals("!") ? new JsonPrimitive(!bool(operand))
                         : new JsonPrimitive(length(operand));
                 }
-                case "+", "-", "*", "/", "Min", "Max", "<", "<=", ">", ">=" -> {
+                case "Str" -> {
+                    arity(node, 1);
+                    JsonElement operand = value(node.get(1), depth + 1);
+                    yield operand == null ? null : new JsonPrimitive(display(operand, MAX_TEXT, "string exceeds size limit"));
+                }
+                case "+" -> {
+                    arity(node, 2);
+                    JsonElement left = value(node.get(1), depth + 1);
+                    JsonElement right = value(node.get(2), depth + 1);
+                    yield add(left, right);
+                }
+                case "-", "*", "/", "Min", "Max", "<", "<=", ">", ">=" -> {
                     arity(node, 2);
                     JsonElement left = value(node.get(1), depth + 1);
                     JsonElement right = value(node.get(2), depth + 1);
@@ -308,11 +326,41 @@ final class ScriptValues {
     }
 
     static String string(JsonElement value) {
-        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
-            throw new Failure("expected a string");
-        String text = value.getAsString();
+        if (!isString(value)) throw new Failure("expected a string");
+        return checkedText(value.getAsString());
+    }
+
+    private static boolean isString(JsonElement value) {
+        return value.isJsonPrimitive() && value.getAsJsonPrimitive().isString();
+    }
+
+    private static boolean isNumber(JsonElement value) {
+        return value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber();
+    }
+
+    private static String checkedText(String text) {
         if (text.length() > MAX_TEXT) throw new Failure("string exceeds size limit");
         return text;
+    }
+
+    private static String display(JsonElement value, int limit, String error) {
+        if (isString(value)) {
+            String text = value.getAsString();
+            if (text.length() > limit) throw new Failure(error);
+            return text;
+        }
+        var result = new StringBuilder();
+        var output = new Writer() {
+            @Override public void write(char[] chars, int start, int count) {
+                if (count > limit - result.length()) throw new Failure(error);
+                result.append(chars, start, count);
+            }
+
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        DISPLAY_JSON.toJson(value, new JsonWriter(output));
+        return result.toString();
     }
 
     static String name(JsonElement value) {
@@ -383,8 +431,7 @@ final class ScriptValues {
     }
 
     private static BigDecimal number(JsonElement value) {
-        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber())
-            throw new Failure("expected a number");
+        if (!isNumber(value)) throw new Failure("expected a number");
         Number number = value.getAsNumber();
         return number instanceof BigDecimal decimal ? checked(decimal) : decimal(number.toString());
     }
@@ -421,9 +468,26 @@ final class ScriptValues {
         });
     }
 
+    private static JsonPrimitive add(JsonElement left, JsonElement right) {
+        requireAddend(left);
+        requireAddend(right);
+        if (left == null || right == null) return null;
+        if (isString(left) && isString(right)) {
+            String first = left.getAsString(), second = right.getAsString();
+            if (second.length() > MAX_TEXT - first.length()) throw new Failure("string exceeds size limit");
+            return new JsonPrimitive(first + second);
+        }
+        if (isNumber(left) && isNumber(right)) return numeric(number(left).add(number(right)));
+        throw new Failure("addition expects two numbers or two strings");
+    }
+
+    private static void requireAddend(JsonElement value) {
+        if (value != null && !isString(value) && !isNumber(value))
+            throw new Failure("addition expects two numbers or two strings");
+    }
+
     private static JsonPrimitive binary(String operator, BigDecimal left, BigDecimal right) {
         return switch (operator) {
-            case "+" -> numeric(left.add(right));
             case "-" -> numeric(left.subtract(right));
             case "*" -> numeric(left.multiply(right));
             case "/" -> numeric(divide(left, right));
@@ -456,14 +520,18 @@ final class ScriptValues {
     }
 
     static long waitTicks(JsonElement value) {
+        return positiveTicks(value, "Wait duration");
+    }
+
+    static long positiveTicks(JsonElement value, String label) {
         BigInteger ticks;
         try {
             ticks = number(value).toBigIntegerExact();
         } catch (ArithmeticException | Failure error) {
-            throw new Failure("Wait duration must be a positive integer");
+            throw new Failure(label + " must be a positive integer");
         }
         if (ticks.signum() <= 0 || ticks.compareTo(MAX_WAIT) > 0)
-            throw new Failure("Wait duration must be a positive integer within unsigned 64-bit range");
+            throw new Failure(label + " must be a positive integer within unsigned 64-bit range");
         return ticks.longValue();
     }
 
@@ -534,11 +602,7 @@ final class ScriptValues {
                     if (next != '{' || after != '}') throw new Failure("unmatched brace in Print format");
                     if (argument >= arguments) throw new Failure("too many placeholders in Print format");
                     if (result != null) {
-                        JsonElement value = values.get(argument);
-                        String text = value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
-                            ? value.getAsString() : value.toString();
-                        if (text.length() > maximum - result.length()) throw new Failure("Print line exceeds size limit");
-                        result.append(text);
+                        result.append(display(values.get(argument), maximum - result.length(), "Print line exceeds size limit"));
                     }
                     ++argument;
                     continue;

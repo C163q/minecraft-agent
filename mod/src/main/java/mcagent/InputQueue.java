@@ -76,6 +76,10 @@ final class InputQueue {
         }
     }
     record Tick(Set<String> held, MouseDispatch.Actions mouse, int line, MouseDispatch.Prepared prepared) {}
+    enum CaptureKind { SHOT, BEGIN, END }
+    /** Recording intervals use unsigned long bits, like the queue's input durations. */
+    record CaptureAction(CaptureKind kind, Path path, long interval) {}
+    private record Capture(CaptureKind kind, Path literal, InputValues.Capture operands) {}
 
     private sealed interface Flow permits Choice, Loop, Jump {}
     private record Branch(int line, JsonElement expr, List<Run> body) {}
@@ -87,7 +91,7 @@ final class InputQueue {
     private record Run(int line, String file, String source, long ticks, Set<String> legacyHeld,
                        Map<String,String> keys, MouseDispatch.Actions mouse,
                        boolean waitMouse, boolean clear, boolean pause, String event, List<Run> body,
-                       boolean clearListeners, Path screenshot, String call, boolean async, boolean returned, InputValues values,
+                       boolean clearListeners, Capture capture, String call, boolean async, boolean returned, InputValues values,
                        Flow flow) {}
 
     private record RunDecoder(Set<String> knownKeys, boolean incremental, Map<String,List<String>> params) {
@@ -134,11 +138,9 @@ final class InputQueue {
                 }
                 if (returned) controls++;
                 boolean clearListeners = flag(json, "clear_listeners");
-                var screenshot = json.has("screenshot") ? Path.of(json.get("screenshot").getAsString()) : null;
-                if (screenshot != null && !screenshot.isAbsolute())
-                    throw new IllegalArgumentException("expected absolute screenshot path");
+                var capture = readCapture(json);
                 if (clearListeners) controls++;
-                if (screenshot != null) controls++;
+                if (capture != null) controls++;
                 Flow flow = null;
                 if (json.has("flow")) {
                     if (!incremental) throw new IllegalArgumentException("flow requires queue_version 1");
@@ -146,7 +148,8 @@ final class InputQueue {
                     flow = readFlow(json.getAsJsonObject("flow"), line, file, inHandler, inLoop);
                     controls++;
                 }
-                var values = InputValues.read(json.getAsJsonObject("v"), event, call, returned);
+                var values = json.has("record_op") ? InputValues.NONE
+                    : InputValues.read(json.getAsJsonObject("v"), event, call, returned);
                 if (call != null && values.args().size() != params.get(call).size())
                     throw new IllegalArgumentException("$" + call + " expects " + params.get(call).size() + " arguments");
                 if ((values.assignment() && call == null) || values.op().equals("print")) controls++;
@@ -178,12 +181,36 @@ final class InputQueue {
                 else if (!incremental) source = "legacy input, held " + held;
                 else source = "input at line " + line;
                 return new Run(line, file, source, ticks, incremental ? null : held, actions, mouse, wait, clear, pause,
-                    event, body, clearListeners, screenshot, call, async, returned, values, flow);
+                    event, body, clearListeners, capture, call, async, returned, values, flow);
             } catch (InvalidRun error) {
                 throw error;
             } catch (RuntimeException error) {
                 throw new InvalidRun(file, line, error);
             }
+        }
+
+        private Capture readCapture(JsonObject json) {
+            if (!json.has("record_op")) {
+                if (!json.has("screenshot")) return null;
+                Path path = Path.of(ScriptValues.string(json.get("screenshot")));
+                if (!path.isAbsolute()) throw new IllegalArgumentException("expected absolute screenshot path");
+                return new Capture(CaptureKind.SHOT, path, null);
+            }
+            if (!incremental) throw new IllegalArgumentException("capture operations require queue_version 1");
+            if (json.has("screenshot")) throw new IllegalArgumentException("unexpected legacy screenshot path");
+            String operation = ScriptValues.string(json.get("record_op"));
+            var kind = switch (operation) {
+                case "shot" -> CaptureKind.SHOT;
+                case "begin" -> CaptureKind.BEGIN;
+                case "end" -> CaptureKind.END;
+                default -> throw new IllegalArgumentException("unknown capture operation " + operation);
+            };
+            if (kind == CaptureKind.END) {
+                if (json.has("v") || json.has("cwd")) throw new IllegalArgumentException("unexpected EndRecord operands");
+                return new Capture(kind, null, null);
+            }
+            return new Capture(kind, null,
+                InputValues.Capture.read(json.getAsJsonObject("v"), json.get("cwd"), kind == CaptureKind.BEGIN));
         }
 
         private Flow readFlow(JsonObject flow, int line, String file, boolean inHandler, boolean inLoop) {
@@ -264,6 +291,7 @@ final class InputQueue {
         final Map<String,JsonElement> jobs = new HashMap<>();
         long id, budgetTick;
         int entries;
+        boolean recordingEndedAtStop;
 
         boolean chargeEntry(long tick) {
             if (budgetTick != tick) {
@@ -424,7 +452,9 @@ final class InputQueue {
     private final List<Listener> listeners = new ArrayList<>();
     private final List<Block> pending = new ArrayList<>();
     private List<Origin> pauseListeners = List.of();
-    private final List<Path> screenshots = new ArrayList<>();
+    private final List<CaptureAction> captureActions = new ArrayList<>();
+    private boolean recordingActive;
+    private Boundary suspendedBoundary;
 
     // Use the first handler block ID to identify all handlers of one observed notification.
     // Zero denotes a notification for which no listener was eligible.
@@ -535,10 +565,21 @@ final class InputQueue {
 
     List<Origin> pauseListeners() { return pauseListeners; }
 
-    List<Path> takeScreenshots() {
-        var paths = List.copyOf(screenshots);
-        screenshots.clear();
-        return paths;
+    List<CaptureAction> takeCaptureActions() {
+        var actions = List.copyOf(captureActions);
+        captureActions.clear();
+        return actions;
+    }
+
+    boolean autoEndRecording() {
+        // Finishing playback releases the continuation kept for an intermediate capture.
+        suspendedBoundary = null;
+        if (!recordingActive) return false;
+        recordingActive = false;
+        for (var block : blocks) block.submission.recordingEndedAtStop = true;
+        for (var block : pending) block.submission.recordingEndedAtStop = true;
+        for (var listener : listeners) listener.owner.block.submission.recordingEndedAtStop = true;
+        return true;
     }
     /** Its END stops playback. After that END, older blocks can continue in free play. */
     private Submission foreground;
@@ -560,6 +601,7 @@ final class InputQueue {
             if (block.legacyFinal != null || (!startsWithClear && blocks.stream().anyMatch(b -> b.legacyFinal != null)))
                 throw new IllegalStateException("legacy keyboard targets cannot merge with a retained queue; use a queue-capable client with CLEAR");
         }
+        suspendedBoundary = null;
         activateObserved();
         block.id = ++lastId;
         block.submission.id = block.id;
@@ -575,7 +617,9 @@ final class InputQueue {
         blocks.clear();
         listeners.clear();
         pending.clear();
-        screenshots.clear();
+        captureActions.clear();
+        recordingActive = false;
+        suspendedBoundary = null;
         pauseListeners = List.of();
         persistent.clear();
         forgetForeground();
@@ -599,7 +643,7 @@ final class InputQueue {
     }
 
     String controls(BooleanSupplier moving, Runnable clearMoves, Consumer<String> print, EventJournal journal) {
-        if (!blocks.isEmpty()) {
+        if (suspendedBoundary == null && !blocks.isEmpty()) {
             var newest = blocks.getLast();
             if (newest.submission == foreground && newest.entry() && newest.onlyClearsListeners && pending.isEmpty()) {
                 listeners.clear();
@@ -609,28 +653,45 @@ final class InputQueue {
                 return "end";
             }
         }
-        var boundary = new Boundary(journal);
-        do {
-            boundary.revisit = false;
-            boundary.visited.clear();
+        var boundary = suspendedBoundary;
+        if (boundary == null) {
+            boundary = new Boundary(journal);
+        } else {
+            suspendedBoundary = null;
+            boundary.capture = false;
+            runWork(boundary, moving, clearMoves, print);
+        }
+        while (!boundary.capture) {
             var prepared = new HashSet<Submission>();
             if (!pending.isEmpty()) prepareNotifications(null, boundary, moving, clearMoves, print);
             var order = new ArrayList<>(blocks);
             order.sort(CONTROL_ORDER);
             for (var block : order) {
+                if (boundary.capture) break;
                 if (!blocks.contains(block) || boundary.visited.contains(block)) continue;
                 if (!block.submission.jobs.isEmpty() && prepared.add(block.submission))
                     prepareNotifications(block.submission, boundary, moving, clearMoves, print);
-                if (!boundary.visited.contains(block)) runSeries(block, boundary, moving, clearMoves, print);
+                if (boundary.capture) break;
+                if (!boundary.visited.contains(block)) {
+                    boundary.work.add(block);
+                    runWork(boundary, moving, clearMoves, print);
+                }
                 if (!pending.isEmpty()) prepareNotifications(null, boundary, moving, clearMoves, print);
             }
-        } while (boundary.revisit);
+            if (!boundary.revisit || boundary.capture) break;
+            boundary.revisit = false;
+            boundary.visited.clear();
+        }
+        pauseListeners = boundary.paused.stream().map(b -> b.listener).filter(Objects::nonNull)
+            .sorted(Comparator.comparingLong(l -> l.order)).map(l -> l.origin).toList();
+        if (boundary.capture) {
+            suspendedBoundary = boundary;
+            return "capture";
+        }
         if (completingForeground != null && !blocks.contains(completingForeground)) {
             forgetForeground();
             boundary.end = true;
         }
-        pauseListeners = boundary.paused.stream().map(b -> b.listener).filter(Objects::nonNull)
-            .sorted(Comparator.comparingLong(l -> l.order)).map(l -> l.origin).toList();
         if (!boundary.paused.isEmpty()) return "pause";
         return boundary.end ? "end" : null;
     }
@@ -643,7 +704,7 @@ final class InputQueue {
      */
     private void prepareNotifications(Submission submission, Boundary boundary, BooleanSupplier moving,
                                       Runnable clearMoves, Consumer<String> print) {
-        while (true) {
+        while (!boundary.capture) {
             var watched = new HashSet<String>();
             for (var listener : listeners)
                 if (!listener.handling && listener.origin.resolved_id != null) watched.add(listener.origin.resolved_id);
@@ -668,22 +729,22 @@ final class InputQueue {
             var ready = due.values().stream().filter(b -> !blocked.contains(b))
                 .sorted(Comparator.comparingLong(b -> b.id)).toList();
             if (!ready.isEmpty()) {
-                for (var block : ready) runSeries(block, boundary, moving, clearMoves, print);
+                boundary.work.addAll(ready);
+                runWork(boundary, moving, clearMoves, print);
                 continue;
             }
             if (handlers.isEmpty()) return;
             activateObserved();
             handlers.sort(CONTROL_ORDER);
-            for (var handler : handlers) runSeries(handler, boundary, moving, clearMoves, print);
+            boundary.work.addAll(handlers);
+            runWork(boundary, moving, clearMoves, print);
         }
     }
 
-    // Child startup and a registration for an already available result yield directly to that child or
-    // handler. Keep these continuations on the heap, including chains of late registrations and RETURNs.
-    private void runSeries(Block first, Boundary boundary, BooleanSupplier moving, Runnable clearMoves,
-                           Consumer<String> print) {
-        boundary.work.add(first);
-        while (!boundary.work.isEmpty()) {
+    // Child startup and late registration prepend their continuations to the current work. EndRecord
+    // leaves that work queued until playback finishes writing the file and resumes the same boundary.
+    private void runWork(Boundary boundary, BooleanSupplier moving, Runnable clearMoves, Consumer<String> print) {
+        while (!boundary.work.isEmpty() && !boundary.capture) {
             var block = boundary.work.removeFirst();
             boundary.visited.add(block);
             if (blocks.contains(block) && !boundary.paused.contains(block))
@@ -698,7 +759,7 @@ final class InputQueue {
 
         final Set<Block> paused = new HashSet<>();
         final Set<Frame> deferExit = new HashSet<>();
-        boolean end, revisit;
+        boolean end, revisit, capture;
 
         Boundary(EventJournal journal) { this.journal = journal; }
 
@@ -720,7 +781,7 @@ final class InputQueue {
 
     private void execute(Block block, Boundary boundary, BooleanSupplier moving, Runnable clearMoves,
                          Consumer<String> print) {
-        while (true) {
+        while (!boundary.capture) {
             var frame = block.current();
             var run = frame.head();
             if (run == null) {
@@ -789,7 +850,7 @@ final class InputQueue {
                         return;
                     }
                 } else if (run.clearListeners) listeners.clear();
-                else if (run.screenshot != null) screenshots.add(run.screenshot);
+                else if (run.capture != null) capture(frame, run.capture, boundary);
                 else if (run.pause) {
                     boundary.pause(block);
                     if (frame.head() == null && block.frames.size() == 1 && !block.asyncRoot()) expireListeners(frame);
@@ -801,6 +862,31 @@ final class InputQueue {
                 }
             } catch (IllegalArgumentException error) {
                 throw fail(frame, run, error);
+            }
+        }
+    }
+
+    private void capture(Frame frame, Capture capture, Boundary boundary) {
+        var submission = frame.block.submission;
+        switch (capture.kind) {
+            case SHOT -> {
+                Path path = capture.literal != null ? capture.literal : capture.operands.path(frame.scope);
+                captureActions.add(new CaptureAction(CaptureKind.SHOT, path, 0));
+            }
+            case BEGIN -> {
+                if (recordingActive) throw new IllegalArgumentException("a recording is already active");
+                var path = capture.operands.path(frame.scope);
+                long interval = capture.operands.interval(frame.scope);
+                recordingActive = true;
+                submission.recordingEndedAtStop = false;
+                captureActions.add(new CaptureAction(CaptureKind.BEGIN, path, interval));
+            }
+            case END -> {
+                if (!recordingActive || submission.recordingEndedAtStop) return;
+                recordingActive = false;
+                captureActions.add(new CaptureAction(CaptureKind.END, null, 0));
+                boundary.work.addFirst(frame.block);
+                boundary.capture = true;
             }
         }
     }

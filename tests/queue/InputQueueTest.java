@@ -3,6 +3,7 @@ package mcagent;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -450,6 +451,177 @@ public final class InputQueueTest {
         return queue.controls(() -> moving, () -> moving = false, output::add);
     }
 
+    private static String capture(int line, String operation, String path, String interval) {
+        return control(line, "\"record_op\":\"" + operation + "\"" + (path == null ? "" :
+            ",\"cwd\":\"/tmp/work\",\"v\":{\"expr\":" + path +
+                (interval == null ? "" : ",\"interval\":" + interval) + "}"));
+    }
+
+    void recordingEndYieldsForSaving() {
+        program("", capture(2, "begin", "[\"lit\",\"one.png\"]", null), capture(3, "end", null, null),
+            print(4, "[\"lit\",\"after\"]"));
+        var output = new java.util.ArrayList<String>();
+        equal("capture", controls(output));
+        equal(List.of(), output);
+        equal(List.of(beginRecording("/tmp/work/one.png", 5), endRecording()), queue.takeCaptureActions());
+        equal("end", controls(output));
+        equal(List.of("after\n"), output);
+    }
+
+    void recordingEndPreservesImmediatePauseAndNaturalEnd() {
+        String begin = capture(2, "begin", "[\"lit\",\"one.png\"]", null), end = capture(3, "end", null, null);
+        program("", begin, end, PAUSE, print(6, "[\"lit\",\"after\"]"));
+        var output = new java.util.ArrayList<String>();
+        equal("capture", controls(output));
+        equal(List.of(beginRecording("/tmp/work/one.png", 5), endRecording()), queue.takeCaptureActions());
+        equal("pause", controls(output));
+        equal(List.of(), output);
+        equal("end", controls(output));
+        equal(List.of("after\n"), output);
+        program("", begin, end);
+        equal("capture", controls());
+        equal(List.of(beginRecording("/tmp/work/one.png", 5), endRecording()), queue.takeCaptureActions());
+        equal("end", controls());
+        program("", end, print(4, "[\"lit\",\"noop\"]"));
+        equal("end", controls(output));
+        equal(List.of("after\n", "noop\n"), output);
+    }
+
+    void olderPauseTakesPrecedenceAfterRecordingWrite() {
+        program("", ACTION, PAUSE, ACTION);
+        program("", capture(2, "begin", "[\"lit\",\"new.png\"]", null), ACTION, capture(4, "end", null, null));
+        equal(null, controls());
+        equal(List.of(beginRecording("/tmp/work/new.png", 5)), queue.takeCaptureActions());
+        queue.advance();
+        equal("capture", controls());
+        equal(List.of(endRecording()), queue.takeCaptureActions());
+        equal("pause", controls());
+    }
+
+    void observedPauseSurvivesRecordingWriteWithoutExecutingAgain() {
+        String end = capture(4, "end", null, null);
+        program("", capture(2, "begin", "[\"lit\",\"out.png\"]", null),
+            listener("Hurt", PAUSE, PAUSE), ACTION, end);
+        equal(null, controls());
+        queue.takeCaptureActions();
+        queue.observe("Hurt");
+        queue.advance();
+        equal("capture", controls());
+        equal(List.of(endRecording()), queue.takeCaptureActions());
+        equal("pause", controls());
+        equal(List.of("Hurt"), queue.pauseListeners().stream().map(InputQueue.Origin::event).toList());
+        equal(1, queue.inspect().size());
+        equal("pause", controls());
+        equal(List.of(), queue.inspect());
+    }
+
+    void validatesCaptureInUnusedFunctionBeforeAccepting() {
+        for (String bad : List.of(capture(27, "shot", "[\"num\",\"3\"]", null),
+                capture(27, "begin", "[\"lit\",\"out.png\"]", "[\"num\",\"0\"]"),
+                capture(27, "begin", "[\"lit\",\"out.png\"]", "[\"num\",\"18446744073709551616\"]"),
+                capture(27, "begin", "[\"lit\",\"\"]", null))) {
+            try {
+                program(definition("unused", bad), ACTION);
+                throw new AssertionError("accepted an invalid constant capture operand");
+            } catch (IllegalArgumentException expected) {
+                equal(true, expected.getMessage().contains("27"));
+            }
+        }
+    }
+
+    void recordingErrorsReportNestedSourceAndPreserveFirstBegin() {
+        String begin = capture(2, "begin", "[\"lit\",\"one.png\"]", null);
+        long block = program(definition("nested", capture(27, "begin", "[\"lit\",\"two.png\"]", null)),
+            begin, call(3, "nested"));
+        try {
+            controls();
+            throw new AssertionError("accepted a second BeginRecord");
+        } catch (InputQueue.ValueFailure error) {
+            equal(block, error.block());
+            equal(27, error.line());
+            equal("nested", error.call_stack().getFirst().name());
+            equal(true, error.getMessage().contains("already active"));
+        }
+        equal(List.of(beginRecording("/tmp/work/one.png", 5)), queue.takeCaptureActions());
+        equal(true, queue.autoEndRecording());
+        equal(false, queue.autoEndRecording());
+    }
+
+    private static InputQueue.CaptureAction beginRecording(String path, long interval) {
+        return new InputQueue.CaptureAction(InputQueue.CaptureKind.BEGIN, Path.of(path), interval);
+    }
+
+    private static InputQueue.CaptureAction endRecording() {
+        return new InputQueue.CaptureAction(InputQueue.CaptureKind.END, null, 0);
+    }
+
+    private static InputQueue.CaptureAction screenshot(String path) {
+        return new InputQueue.CaptureAction(InputQueue.CaptureKind.SHOT, Path.of(path), 0);
+    }
+
+    void captureOperandsUseTheirSubmissionDirectoryAndRunOrder() {
+        String name = "[\"var\",\"name\"]", interval = "[\"var\",\"interval\"]";
+        program("", value(2, "let", name, "[\"lit\",\"before.png\"]"),
+            value(3, "let", interval, "[\"num\",\"18446744073709551615\"]"),
+            capture(4, "begin", name, interval), control(5, "\"screenshot\":\"/tmp/legacy.png\""),
+            value(6, "set", name, "[\"lit\",\"after.png\"]"),
+            capture(7, "shot", name, null), capture(8, "end", null, null));
+        equal("capture", controls());
+        equal(List.of(beginRecording("/tmp/work/before.png", -1L), screenshot("/tmp/legacy.png"),
+            screenshot("/tmp/work/after.png"), endRecording()), queue.takeCaptureActions());
+        equal("end", controls());
+        equal(List.of(), queue.takeCaptureActions());
+    }
+
+    void staleEndInOldSubmissionLeavesNewRecordingActive() {
+        String end = capture(6, "end", null, null);
+        program("", capture(2, "begin", "[\"lit\",\"old.png\"]", null), PAUSE, end, ACTION);
+        equal("pause", controls());
+        equal(List.of(beginRecording("/tmp/work/old.png", 5)), queue.takeCaptureActions());
+        equal(true, queue.autoEndRecording());
+        program("", capture(2, "begin", "[\"lit\",\"new.png\"]", null), ACTION, end);
+        equal(null, controls());
+        equal(List.of(beginRecording("/tmp/work/new.png", 5)), queue.takeCaptureActions());
+        queue.advance();
+        equal("capture", controls());
+        equal(List.of(endRecording()), queue.takeCaptureActions());
+        equal("end", controls());
+    }
+
+    void newSubmissionCanEndRecordingRestartedByAnOldSubmission() {
+        String end = capture(6, "end", null, null);
+        program("", capture(2, "begin", "[\"lit\",\"old.png\"]", null), PAUSE,
+            capture(5, "begin", "[\"lit\",\"restart.png\"]", null), ACTION, end);
+        equal("pause", controls());
+        equal(List.of(beginRecording("/tmp/work/old.png", 5)), queue.takeCaptureActions());
+        equal(true, queue.autoEndRecording());
+        program("", ACTION, end);
+        equal(null, controls());
+        equal(List.of(beginRecording("/tmp/work/restart.png", 5)), queue.takeCaptureActions());
+        queue.advance();
+        equal("capture", controls());
+        equal(List.of(endRecording()), queue.takeCaptureActions());
+        equal("end", controls());
+        equal(null, controls());
+        equal(List.of(), queue.takeCaptureActions());
+    }
+
+    void automaticEndMarksAlreadyObservedHandler() {
+        String begin = capture(2, "begin", "[\"lit\",\"old.png\"]", null), end = capture(7, "end", null, null);
+        program("", begin, listener("Hurt", end), PAUSE, ACTION);
+        equal("pause", controls());
+        queue.observe("Hurt");
+        equal(List.of(beginRecording("/tmp/work/old.png", 5)), queue.takeCaptureActions());
+        equal(true, queue.autoEndRecording());
+        program("", capture(2, "begin", "[\"lit\",\"new.png\"]", null), ACTION, end);
+        equal(null, controls());
+        equal(List.of(beginRecording("/tmp/work/new.png", 5)), queue.takeCaptureActions());
+        queue.advance();
+        equal("capture", controls());
+        equal(List.of(endRecording()), queue.takeCaptureActions());
+        equal("end", controls());
+    }
+
     void branchSelectionAndLoopSnapshotSurvivePause() {
         String src = "[\"var\",\"source\"]", item = "[\"var\",\"item\"]";
         String one = "[\"num\",\"1\"]", two = "[\"num\",\"2\"]";
@@ -742,7 +914,7 @@ public final class InputQueueTest {
         queue.observe("Hurt");
         equal("pause", controls());
         equal(1, queue.pauseListeners().size());
-        equal(1, queue.takeScreenshots().size());
+        equal(List.of(screenshot("/tmp/function-handler.png")), queue.takeCaptureActions());
         equal(List.of(5, 5), queue.inspect().stream().map(InputQueue.Entry::line).toList());
         equal("pause", controls()); // The caller resumes, cancelling the helper's pending input.
         equal(List.of(), queue.inspect());
@@ -787,7 +959,7 @@ public final class InputQueueTest {
         queue.observe("Hurt");
         equal("pause", controls());
         equal(List.of("Hurt"), queue.pauseListeners().stream().map(InputQueue.Origin::event).toList());
-        equal(List.of(java.nio.file.Path.of("/tmp/first-handler.png")), queue.takeScreenshots());
+        equal(List.of(screenshot("/tmp/first-handler.png")), queue.takeCaptureActions());
         equal(1, queue.inspect().size());
         equal(null, queue.inspect().getFirst().call_stack());
         tick("s");
@@ -1738,6 +1910,16 @@ public final class InputQueueTest {
     }
 
     public static void main(String[] args) {
+        new InputQueueTest().olderPauseTakesPrecedenceAfterRecordingWrite();
+        new InputQueueTest().observedPauseSurvivesRecordingWriteWithoutExecutingAgain();
+        new InputQueueTest().recordingEndYieldsForSaving();
+        new InputQueueTest().recordingEndPreservesImmediatePauseAndNaturalEnd();
+        new InputQueueTest().validatesCaptureInUnusedFunctionBeforeAccepting();
+        new InputQueueTest().recordingErrorsReportNestedSourceAndPreserveFirstBegin();
+        new InputQueueTest().captureOperandsUseTheirSubmissionDirectoryAndRunOrder();
+        new InputQueueTest().staleEndInOldSubmissionLeavesNewRecordingActive();
+        new InputQueueTest().newSubmissionCanEndRecordingRestartedByAnOldSubmission();
+        new InputQueueTest().automaticEndMarksAlreadyObservedHandler();
         new InputQueueTest().simultaneousObservationsDispatchInRegistrationOrder();
         new InputQueueTest().clearListenersPreservesUnfinishedChildAndOldSubmissionResults();
         new InputQueueTest().canceledJobCannotBeObservedBySurvivingWorker();
