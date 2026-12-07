@@ -87,9 +87,11 @@ def exercise_world_transitions(work, log, play, rpc, block, inspect, delays=None
     ordinary(send("Key(left_control) Key(a)", "Key(t)", "Key(e)", "Key(s)", "Key(t)", "Key(a)", ticks=6))
     assert fixture("flat") == "testa"
     move("button selectWorld.create")
-    created = send('Print("enter")', "Mouse(left)", ticks=1, max_ticks=1, image="transition-created", world="paused")
+    created = send('BeginRecord("enter-record.png")', 'Print("enter")', "Mouse(left)", ticks=1, max_ticks=1, image="transition-created", world="paused")
     transition(created, "enter", None)
     assert created["stdout"] == "enter\n"
+    with Image.open(work / "enter-record.png") as image:
+        image.verify()
     marked = rpc("tools/call", {"name": "cursor_hint", "arguments": {
         "screenshot_id": created["screenshot_id"], "x": created["width"] // 2, "y": created["height"] // 2,
     }})
@@ -148,7 +150,9 @@ def exercise_world_transitions(work, log, play, rpc, block, inspect, delays=None
     assert await_screen("SelectWorldScreen") == "SelectWorldScreen"
     click("row testa")
     move("button selectWorld.select")
-    reopened = send("Mouse(left)", ticks=1, world="paused")
+    reopened = send('BeginRecord("reopened-record.png")', "Mouse(left)", ticks=1, world="paused")
+    with Image.open(work / "reopened-record.png") as image:
+        image.verify()
     transition(reopened, "enter", None)
     assert fixture("toggle-sneak read") == "false", "script-held sneak restored in the next world"
     assert_world_paused()

@@ -1,6 +1,5 @@
 package mcagent;
 
-import java.nio.file.Path;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import net.minecraft.resources.Identifier;
@@ -11,6 +10,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
@@ -50,7 +50,7 @@ public final class Playback {
     private String pauseReason;
     private String lastError;
     private List<InputQueue.Origin> pauseListeners = List.of();
-    private List<Path> screenshotPaths = List.of();
+    private final RecordingCapture recording = new RecordingCapture();
     private long captureGeneration;
     private boolean renderReady, capturing;
     private boolean freeze, pauseConfirmed;
@@ -87,6 +87,7 @@ public final class Playback {
         JsonElement returnValue;
         ScriptError error;
         String captureError;
+        RecordingCapture.Batch transitionCapture;
 
         void print(String line) {
             if (line.length() > ScriptValues.MAX_OUTPUT_CHARS - stdout.length())
@@ -140,7 +141,7 @@ public final class Playback {
     void start(Minecraft mc, Snapshot snapshot, JsonObject program, CompletableFuture<Observation> result) {
         if (result.isDone()) return;
         checkContext(mc);
-        if (!screenshotPaths.isEmpty() || capturing) throw new IllegalStateException("a frame capture is completing");
+        if (recording.hasWork() || capturing) throw new IllegalStateException("a frame capture is completing");
         if (active != null || snapshot.level != mc.level || !supports(mc))
             throw new IllegalStateException("game context changed; inspect the game before resubmitting");
         if (!program.has("queue_version") && !queue.persistent().equals(snapshot.persistent))
@@ -245,6 +246,10 @@ public final class Playback {
         var old = active;
         active = null;
         transition = null;
+        if (recording.inProgress()) {
+            reason += "; recording ended without a confirmed final frame";
+            if (old == null) LoggerFactory.getLogger("minecraft-agent").warn("{}", reason);
+        }
         clearInput(mc);
         pauseReason = null;
         if (old != null) old.result.completeExceptionally(new IllegalStateException(reason));
@@ -257,7 +262,7 @@ public final class Playback {
         freeze = pauseConfirmed = endInNativeMenu = false;
         lastError = null;
         pauseListeners = List.of();
-        screenshotPaths = List.of();
+        recording.discard();
         renderReady = capturing = false;
         captureGeneration++;
         fence.set(null);
@@ -271,10 +276,26 @@ public final class Playback {
     /** Claims a native operation invoked during input dispatch or the resulting vanilla tick. */
     public long beginWorldTransition(Minecraft mc, String direction) {
         var request = active;
-        if (transition != null || request == null || request.result.isDone() || !appliedInput) return 0;
+        if (transition != null || !appliedInput) return 0;
+        boolean manualRecording = request == null && recording.inProgress();
+        if (manualRecording) {
+            var options = new JsonObject();
+            options.addProperty("include_screenshot", false);
+            active = request = new Request(options, new CompletableFuture<>());
+        }
+        if (request == null || request.result.isDone()) return 0;
         var wait = new WorldTransition(++nextTransitionToken, direction, request.result, System.nanoTime());
         transition = wait;
+        if (manualRecording) wait.result.whenComplete((frame, failure) -> {
+            if (failure != null || frame.output().captureError() != null)
+                LoggerFactory.getLogger("minecraft-agent").warn("Recording during a world transition failed: {}",
+                    failure != null ? failure.toString() : frame.output().captureError());
+            wait.finishDelivery(wait.result, failure == null);
+        });
         request.executed++;
+        recording.advance();
+        recording.finish();
+        request.transitionCapture = recording.detach();
         pauseReason = "world_changed";
         toggles.clearForWorldChange();
         clearInput(mc);
@@ -311,7 +332,7 @@ public final class Playback {
         if (!supports(mc)) return;
         if (pauseReason != null) {
             // The outstanding peer must receive the confirmed frame even if the player resumes immediately.
-            if (active != null || !screenshotPaths.isEmpty()) resumeAfterCapture = !resumeAfterCapture;
+            if (active != null || recording.hasWork() || capturing) resumeAfterCapture = !resumeAfterCapture;
             else resume(mc);
         } else if (inTick) {
             hotkeyStop = !hotkeyStop;
@@ -425,6 +446,7 @@ public final class Playback {
         if (appliedInput) {
             appliedInput = false;
             queue.advance();
+            recording.advance();
             if (active != null) active.executed++;
             resolveControls(mc);
         } else if (hotkeyStop) {
@@ -445,13 +467,14 @@ public final class Playback {
             stopWithError(mc, failure);
             return;
         }
-        if (hotkeyStop) {
+        if (hotkeyStop && !"capture".equals(boundary)) {
             hotkeyStop = false;
             if (queue.pauseListeners().isEmpty()) boundary = "hotkey";
         }
-        screenshotPaths = queue.takeScreenshots();
+        recording.apply(queue.takeCaptureActions());
+        // EndRecord may need to flush before the remaining zero-tick controls on this same boundary.
         if (boundary == null && active != null && active.executed >= active.maxTicks) boundary = "max_ticks";
-        if (boundary == null && !screenshotPaths.isEmpty()) boundary = "capture";
+        if (boundary == null && recording.hasWork()) boundary = "capture";
         if (boundary != null) stop(mc, boundary);
     }
 
@@ -464,11 +487,15 @@ public final class Playback {
             active.returnValue = queue.takeReturnValue();
         }
         hotkeyStop = false;
-        screenshotPaths = queue.takeScreenshots();
+        recording.apply(queue.takeCaptureActions());
         stop(mc, "error");
     }
 
     private void stop(Minecraft mc, String reason) {
+        if (!reason.equals("capture")) {
+            queue.autoEndRecording();
+            recording.finish();
+        }
         running = false;
         pauseReason = reason;
         pauseListeners = reason.equals("pause") ? queue.pauseListeners() : List.of();
@@ -541,16 +568,21 @@ public final class Playback {
         var events = request.events.seal();
         var report = new Transition(wait.direction, status, true);
         String inputScreen = GameInspection.screenName(mc);
-        Output output = request.output();
-        if (!request.includeScreenshot) {
+        var files = request.transitionCapture;
+        if (!request.includeScreenshot && files.empty()) {
             request.result.complete(new Observation(request.executed, world, "world_changed", List.of(), events,
-                null, null, report, inputScreen, output));
+                null, null, report, inputScreen, request.output()));
             return;
         }
         // Native loading and saving can discard queued client tasks. Only the frozen frame data crosses threads.
         long ticks = request.executed;
+        Consumer<Throwable> failed = failure -> {
+            request.captureError = "screenshot failed: " + failure;
+            request.result.complete(new Observation(ticks, world, "world_changed", List.of(), events,
+                null, null, report, inputScreen, request.output()));
+        };
         try {
-            var camera = FrameCamera.snapshot(mc);
+            var camera = request.includeScreenshot ? FrameCamera.snapshot(mc) : null;
             Screenshot.takeScreenshot(mc.gameRenderer.mainRenderTarget(), image -> {
                 if (request.result.isDone()) {
                     image.close();
@@ -560,21 +592,21 @@ public final class Playback {
                     CompletableFuture.runAsync(() -> {
                         try (image) {
                             if (!request.result.isDone()) {
-                                byte[] png = FrameFiles.encode(image, List.of());
+                                byte[] png = files.process(image, request.includeScreenshot);
                                 request.result.complete(new Observation(ticks, world, "world_changed", List.of(),
-                                    events, png, camera, report, inputScreen, output));
+                                    events, png, camera, report, inputScreen, request.output()));
                             }
                         } catch (IOException | RuntimeException failure) {
-                            request.result.completeExceptionally(failure);
+                            failed.accept(failure);
                         }
                     });
                 } catch (RuntimeException failure) {
                     image.close();
-                    request.result.completeExceptionally(failure);
+                    failed.accept(failure);
                 }
             });
         } catch (RuntimeException failure) {
-            request.result.completeExceptionally(failure);
+            failed.accept(failure);
         }
     }
 
@@ -588,7 +620,7 @@ public final class Playback {
         if (transition != null) return;
         checkContext(mc);
         var r = active;
-        if (r == null && screenshotPaths.isEmpty()) {
+        if (r == null && !recording.hasWork()) {
             if (endInNativeMenu && pauseConfirmed) freeze = false;
             return;
         }
@@ -600,26 +632,25 @@ public final class Playback {
         // Close the window at the stop frame before starting any readback and encoding.
         var events = r != null && !intermediate ? r.events.seal() : null;
         boolean returnImage = r != null && r.includeScreenshot && !intermediate;
-        if (!returnImage && screenshotPaths.isEmpty()) {
+        if (!returnImage && !recording.hasWork()) {
             completeStop(mc, r, world, reason, events, null, null);
             return;
         }
         final long generation = captureGeneration;
-        var paths = screenshotPaths;
+        var files = recording.detach();
         try {
             capturing = true;
             var camera = returnImage ? FrameCamera.snapshot(mc) : null;
             Screenshot.takeScreenshot(mc.gameRenderer.mainRenderTarget(), image -> {
                 CompletableFuture.supplyAsync(() -> {
                     try (image) {
-                        return FrameFiles.encode(image, paths);
+                        return files.process(image, returnImage);
                     } catch (IOException error) {
                         throw new UncheckedIOException(error);
                     }
                 }).whenComplete((png, failure) -> mc.execute(() -> {
                     if (captureGeneration != generation) return;
                     capturing = false;
-                    screenshotPaths = List.of();
                     if (failure != null) captureFailed(mc, world, events, failure);
                     else if (intermediate) {
                         if (resumeAfterCapture) {
@@ -637,8 +668,9 @@ public final class Playback {
 
     private void captureFailed(Minecraft mc, String world, EventJournal.Report events, Throwable failure) {
         var request = active;
-        screenshotPaths = List.of();
-        capturing = resumeAfterCapture = false;
+        queue.autoEndRecording();
+        recording.discard();
+        capturing = resumeAfterCapture = hotkeyStop = false;
         if ("capture".equals(pauseReason)) pauseReason = "pause";
         String message = "screenshot failed: " + failure;
         lastError = lastError == null ? message : lastError + "; " + message;
