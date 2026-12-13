@@ -48,7 +48,7 @@ final class VideoEncoder {
         var child = new ProcessBuilder(args).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
         process = child;
         if (cancelled) {
-            child.destroyForcibly();
+            terminate(child);
             throw new IOException("recording cancelled");
         }
         input = child.getOutputStream();
@@ -64,7 +64,7 @@ final class VideoEncoder {
                 long start = since;
                 if (start != 0 && System.nanoTime()-start >= timeout && start == since) {
                     timedOut = true;
-                    child.toHandle().destroyForcibly();
+                    terminate(child);
                     break;
                 }
                 try { Thread.sleep(100); }
@@ -105,10 +105,16 @@ final class VideoEncoder {
         temp = null;
     }
 
+    private static void terminate(Process child) {
+        // A configured wrapper may leave its child holding the input pipe open.
+        child.descendants().forEach(ProcessHandle::destroyForcibly);
+        child.toHandle().destroyForcibly();
+    }
+
     void abort() {
         cancelled = true;
         var child = process;
-        if (child != null && child.isAlive()) child.toHandle().destroyForcibly();
+        if (child != null && child.isAlive()) terminate(child);
     }
 
     IOException failure(Exception cause) {

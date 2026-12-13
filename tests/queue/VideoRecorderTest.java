@@ -30,6 +30,43 @@ public final class VideoRecorderTest {
         return result;
     }
 
+    private static void slowEncoder(BufferedImage first) throws Exception {
+        var script = Files.createTempFile(Path.of("."), "slow", ".py").toAbsolutePath();
+        Files.writeString(script, """
+            #!/usr/bin/env python3
+            import sys, time
+            if sys.argv[-1] == '-':
+                sys.stdin.buffer.read()
+            else:
+                with open(sys.argv[-1], 'wb') as output:
+                    while sys.stdin.buffer.read(80*60*3):
+                        time.sleep(.06)
+                        output.write(b'.')
+            """);
+        check(script.toFile().setExecutable(true), "executable");
+        var slow = new VideoRecorder(OUTPUT, script.toString(), 500);
+        try {
+            slow.start(first);
+            slow.finish(first, 1_000_000_000L);
+            check(Files.size(OUTPUT) == 30, "slow encoding lost frames");
+        } finally { slow.cancel(); Files.delete(script); }
+    }
+
+    private static void inheritedPipe() throws Exception {
+        var script = Files.createTempFile(Path.of("."), "wrapper", ".sh").toAbsolutePath();
+        Files.writeString(script, "#!/bin/sh\ncase \"$*\" in *'-f null -') exec cat >/dev/null;; esac\nsleep 4; exit 1\n");
+        check(script.toFile().setExecutable(true), "executable");
+        var stuck = new VideoRecorder(OUTPUT, script.toString(), 500);
+        long now = System.nanoTime();
+        try {
+            stuck.start(frame(800, 480, Color.BLACK));
+            throw new AssertionError("accepted stalled first frame");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("timed out"), expected.toString());
+        } finally { stuck.cancel(); Files.delete(script); }
+        check(System.nanoTime() - now < TimeUnit.SECONDS.toNanos(3), "inherited stdin still blocked");
+    }
+
     public static void main(String[] args) throws Exception {
         var first = frame(81, 61, Color.RED);
         var last = frame(40, 60, Color.BLUE);
@@ -63,7 +100,8 @@ public final class VideoRecorderTest {
         check(Files.readString(OUTPUT).equals("keep"), "partial recording replaced target");
         var video = new VideoRecorder(OUTPUT, "ffmpeg", 5000);
         video.start(first);
-        for (int i=1; i<2000; i++) video.offer(first, i * 500_000L);
+        var middle = frame(80, 60, Color.GREEN);
+        video.offer(middle, 500_000_000L);
         video.finish(last, 2_000_000_000L);
         String result = new String(run("ffprobe", "-v", "error", "-show_entries",
             "stream=width,height,nb_frames,codec_name,duration,avg_frame_rate", OUTPUT.toString()));
@@ -73,14 +111,18 @@ public final class VideoRecorderTest {
             "-pix_fmt", "rgb24", "pipe:1");
         int center = (30*80+40)*3, end = 59*80*60*3;
         check((pixels[center]&255)>220 && (pixels[end+center+2]&255)>220 && (pixels[end+2]&255)<20, "endpoints");
+        check((pixels[30*80*60*3+center+1]&255)>220, "missing intermediate frame");
         var cancelled = new VideoRecorder(OUTPUT, "ffmpeg", 5000);
         cancelled.start(first);
+        for (int i=1; i<2000; i++) cancelled.offer(middle, i * 500_000L);
         cancelled.cancel();
         var one = new VideoRecorder(OUTPUT, "ffmpeg", 5000);
         one.start(first);
         one.finish(first, 0);
         check(new String(run("ffprobe", "-v", "error", "-show_entries", "stream=nb_frames",
             OUTPUT.toString())).contains("nb_frames=1\n"), "single frame");
+        slowEncoder(first);
+        inheritedPipe();
         Files.delete(OUTPUT);
         System.out.println("PASS video endpoints, encoder errors, fixed canvas and timing");
     }

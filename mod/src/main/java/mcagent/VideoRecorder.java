@@ -23,7 +23,7 @@ final class VideoRecorder {
     private volatile IOException failure;
     private BufferedImage canvas;
     private byte[] bytes;
-    private long written;
+    private volatile long written;
 
     VideoRecorder(Path target) {
         this(target, System.getenv().getOrDefault("MINECRAFT_AGENT_FFMPEG", "ffmpeg"), 5000);
@@ -38,18 +38,30 @@ final class VideoRecorder {
         double scale = Math.min(1, Math.min(1920.0/first.getWidth(), 1080.0/first.getHeight()));
         int width = Math.max(2, (int)(scale*first.getWidth()) & ~1);
         int height = Math.max(2, (int)(scale*first.getHeight()) & ~1);
+        var ready = new CompletableFuture<Void>();
+        Thread.ofPlatform().daemon().name("minecraft-agent-video").start(() -> {
+            try {
+                canvas = new BufferedImage(width, height, BufferedImage.TYPE_3BYTE_BGR);
+                bytes = ((DataBufferByte)canvas.getRaster().getDataBuffer()).getData();
+                encoder.start(width, height);
+                draw(first);
+                encoder.write(bytes);
+                written = 1;
+                ready.complete(null);
+                consume();
+            } catch (Exception error) {
+                encoder.cleanup();
+                ready.completeExceptionally(encoder.failure(error));
+            }
+        });
         try {
-            canvas = new BufferedImage(width, height, BufferedImage.TYPE_3BYTE_BGR);
-            bytes = ((DataBufferByte)canvas.getRaster().getDataBuffer()).getData();
-            encoder.start(width, height);
-            draw(first);
-            encoder.write(bytes);
-            written = 1;
-            Thread.ofPlatform().daemon().name("minecraft-agent-video").start(this::consume);
-        } catch (IOException | RuntimeException error) {
-            encoder.cleanup();
-            throw new IOException(encoder.failure(error).getMessage() +
-                ". Check MINECRAFT_AGENT_FFMPEG, install FFmpeg with libx264 and check the output directory.", error);
+            ready.get(timeout * 2L, TimeUnit.MILLISECONDS);
+        } catch (ExecutionException e) {
+            throw new IOException(e.getCause().getMessage() +
+                ". Check MINECRAFT_AGENT_FFMPEG, install FFmpeg with libx264 and check the output directory.", e);
+        } catch (TimeoutException | InterruptedException e) {
+            cancel();
+            throw new IOException("FFmpeg startup interrupted or timed out", e);
         }
     }
 
@@ -65,7 +77,16 @@ final class VideoRecorder {
         var last = new Sample(image, elapsed, true);
         while (!pending.offer(last)) pending.poll();
         try {
-            done.get(timeout * 2L, TimeUnit.MILLISECONDS);
+            // Slow encoding can leave many time slots to fill. Only time out a stalled worker.
+            while (true) {
+                long previous = written;
+                try {
+                    done.get(timeout * 2L, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (TimeoutException e) {
+                    if (previous == written) throw e;
+                }
+            }
         } catch (ExecutionException e) {
             throw new IOException(e.getCause().getMessage(), e.getCause());
         } catch (TimeoutException | InterruptedException e) {
@@ -106,6 +127,7 @@ final class VideoRecorder {
                 }
             }
         } catch (Exception e) {
+            encoder.cleanup();
             failure = encoder.failure(e);
             done.completeExceptionally(failure);
         } finally {
