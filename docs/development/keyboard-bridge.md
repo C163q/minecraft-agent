@@ -41,6 +41,12 @@ MINECRAFT_AGENT_MOUSE_MAX_SPEED = "50"
 
 暂停图标的源文件是 [pause.svg](../../mod/art/pause.svg)。修改后在仓库根目录运行 `rsvg-convert -o mod/src/main/resources/mcagent/pause.png mod/art/pause.svg` 更新游戏纹理。
 
+## 视频录制的暂停边界
+
+握手中的 `input_video` 只表示 Mod 能处理视频指令。间隔求值为 0 时，`InputQueue` 保存启动命令的执行位置，让 `Playback` 等待首帧和后台编码器启动。成功后继续同一输入边界，失败时按原提交报告错误。[视频录制参考](../input-script/timing.md#按现实时间录制视频)给出 FFmpeg 配置和返回字段。
+
+普通采样由 [ClientLoop](../../mod/src/main/java/mcagent/mixin/ClientLoop.java) 在原版绘制后触发，避免走每张拼图采样都需要的暂停确认。结束录制时再取确认帧，按取帧时间结束视频。切换存档时先清理旧输入，录制继续到返回目标画面或过渡画面。检查视频错误时同时核对 `capture_error` 和 PNG，视频写入失败时仍可能有可用的停止图。
+
 ## 验证改动
 
 在项目根目录运行 Rust 测试和静态检查。离线执行需要先按 README 构建一次，或预先缓存锁文件中的依赖。
@@ -69,3 +75,5 @@ python3 tests/game/run.py /absolute/game-root/versions/26.3-Fabric/26.3-Fabric.j
 | `--world-transitions` | 创建、保存退出、重开存档与需要用户选择的界面 |
 | `--transition-delays` | 存档切换，并延迟服务器启动和停止以验证取消、超时与过渡帧 |
 | `--codex` | 在常规测试中加入独立 Codex CLI 会话，让模型根据 MCP 图片标点、瞄准并观察结果。需要已配置的 CLI 和模型访问权限，可通过 `MINECRAFT_AGENT_CODEX_MODEL` 指定模型，记录在测试目录的 `codex-mouse/` 下 |
+
+在命令前设置 `MINECRAFT_AGENT_TEST_VIDEO=1` 可加入视频验收，需要 `PATH` 中有带 libx264 的 `ffmpeg` 及 `ffprobe`。配合 `--recording` 验证编码、持续推进的服务器时间、错误恢复和末帧。配合 `--world-transitions` 验证切换期间的录制。设置 `MINECRAFT_AGENT_TEST_VIDEO=missing` 并使用 `--recording` 时，测试实例会指定不存在的编码器路径，验证依赖检查时机和队列保留。

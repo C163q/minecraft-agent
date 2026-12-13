@@ -1,4 +1,5 @@
 """Drive native single-player menus through MCP and observe the destination frame."""
+import os
 import re
 import time
 
@@ -121,11 +122,16 @@ def exercise_world_transitions(work, log, play, rpc, block, inspect, delays=None
     offset = len(log.read_text())
     # Left-click starts disconnect. The right-click on that same tick and the
     # queued handler and script actions must never reach native input.
+    video = os.getenv("MINECRAFT_AGENT_TEST_VIDEO") == "1"
+    record = ['BeginRecord("leave.mp4", 0)'] if video else []
     left = send("ON(ScreenOpened)", "BEGIN", "Wait(1000)", "Key(y)", "END",
-                "Key(escape)", quit_position, "Wait(20)",
+                *record, "Key(escape)", quit_position, "Wait(20)",
                 "Mouse(left) Mouse(right) MouseMove(Px(1), Px(0), Px(0.1))", "Key(y)", "Wait(200)",
                 ticks=23, max_ticks=23, image="transition-left")
     transition(left, "leave", "TitleScreen")
+    if video:
+        from recording import check_video
+        check_video(work / "leave.mp4", work / "transition-left.png")
     handler, = left["events"]
     assert handler["event"] == "ScreenOpened" and handler["screen"] == "PauseScreen", left
     origin, = handler["listeners"]
@@ -150,9 +156,13 @@ def exercise_world_transitions(work, log, play, rpc, block, inspect, delays=None
     assert await_screen("SelectWorldScreen") == "SelectWorldScreen"
     click("row testa")
     move("button selectWorld.select")
-    reopened = send('BeginRecord("reopened-record.png")', "Mouse(left)", ticks=1, world="paused")
-    with Image.open(work / "reopened-record.png") as image:
-        image.verify()
+    if video:
+        reopened = send('BeginRecord("enter.mp4", 0)', "Mouse(left)", ticks=1, world="paused")
+        check_video(work / "enter.mp4")
+    else:
+        reopened = send('BeginRecord("reopened-record.png")', "Mouse(left)", ticks=1, world="paused")
+        with Image.open(work / "reopened-record.png") as image:
+            image.verify()
     transition(reopened, "enter", None)
     assert fixture("toggle-sneak read") == "false", "script-held sneak restored in the next world"
     assert_world_paused()

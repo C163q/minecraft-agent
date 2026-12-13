@@ -7,6 +7,7 @@
 - Linux 桌面环境。游戏和 MCP 在本机以同一用户运行，游戏使用未对局域网开放的单人世界。
 - 能从启动器运行 Minecraft Java Edition **26.3**，并已为目标实例安装 Fabric Loader **0.20.1**。下面以 HMCL 的独立实例 `26.3-Agent` 为例；构建会读取实例的版本 JSON、游戏 JAR 和启动器下载的库。Mod 仅依赖游戏和 Loader，无需另装 Fabric API。
 - 从源码构建需要 **JDK 25 或更高版本**（含 `javac` 和 `jar`，已验证 JDK 27）、**Python 3**、系统链接器（如 `cc`）以及 **Rust 和 Cargo**（锁定依赖要求 Rust 至少 1.88）。首次构建时 Cargo 需要下载尚未缓存的依赖。
+- 仅[录制 MP4 视频](docs/input-script/timing.md#按现实时间录制视频)需要带 `libx264` 的 **FFmpeg**。游戏默认从 `PATH` 查找 `ffmpeg`。若启动器找不到它，在目标实例的环境变量中指定可执行文件路径，例如 `MINECRAFT_AGENT_FFMPEG=/usr/bin/ffmpeg`。
 - 下例使用已配置好的 **Codex CLI**。其他支持 stdio MCP 和图片工具结果的客户端也可以连接。
 
 ## 编译和安装
