@@ -1,4 +1,4 @@
-"""Check recorded PNGs and tool return boundaries using the production MCP."""
+"""Check recorded PNGs, optional videos and tool return boundaries using the production MCP."""
 import json
 import os
 import re
@@ -101,7 +101,7 @@ def exercise_recording(work, play, rpc, block, log):
     marker = work / "measure-world"
     marker.touch()
     try:
-        result = send('BeginRecord("walk.mp4", 0)', "KeyPress(w)", "Wait(20)", "KeyRelease(w)",
+        result = send('ScreenShot("first.png")', 'BeginRecord("walk.mp4", 0)', "KeyPress(w)", "Wait(20)", "KeyRelease(w)",
                       ticks=22, screenshot=True)
     finally:
         marker.unlink()
@@ -112,6 +112,7 @@ def exercise_recording(work, play, rpc, block, log):
     assert len(running) > 5 and running[-1]-running[0]+1 == len(running), measured
     assert re.findall(r"AGENT_KEY 26 ([01])", native) == ["1", "0"], native
     check_video(work / "walk.mp4", work / "recording-stopped.png", 0.6)
+    check_video(work / "walk.mp4", work / "first.png", first=True)
     send('LET $i = 0', 'BeginRecord("one.mp4", $i)', 'EndRecord', 'Print("saved")', ticks=0)
     check_video(work / "one.mp4")
     send('BeginRecord("short.mp4", 0)', "Wait(9)", "EndRecord", max_ticks=2, ticks=2)
@@ -133,10 +134,35 @@ def exercise_recording(work, play, rpc, block, log):
     assert "stdout" not in status and (work / "directory.mp4").is_dir()
     assert not list(work.glob(".minecraft-agent-*.mp4"))
     send("CLEAR", ticks=0)
+    # A failed flush must consume the deferred F8 and leave the next call free to run.
+    hotkey = rejected('BeginRecord("directory.mp4", 0)', "Key(f8)", "EndRecord", ticks=1)
+    assert hotkey["pause_reason"] == "hotkey", hotkey
+    recovered = send("CLEAR", "Wait(1)", ticks=None)
+    combined = rejected('ScreenShot("no-folder/bad.png")', 'BeginRecord("saved.mp4", 0)',
+                        "Wait(3)", ticks=0)
+    retained = rpc("tools/call", {"name": "inspect_input", "arguments": {}})["structuredContent"]
+    shot = rpc("tools/call", {"name": "input_script", "arguments": block(
+        "CLEAR", 'BeginRecord("saved2.mp4", 0)', "Wait(2)", 'ScreenShot("no-folder/end.png") PAUSE')})
+    send("CLEAR", "PAUSE", "Wait(2)", 'BeginRecord("free.mp4", 0)', "Wait(1)", ticks=0)
+    send("Wait(1)", ticks=1)
+    observer_input(work, "press f8")
+    observer_input(work, "release f8")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not (work / "free.mp4").exists():
+        time.sleep(.1)
+    manual = (work / "free.mp4").exists()
+    check_video(work / "saved.mp4")
+    check_video(work / "saved2.mp4")
+    assert (recovered["ticks"], combined["pause_reason"], retained["queue"]["total"],
+            len(shot["content"]), manual) == (1, "pause", 1, 2, True), (
+                recovered["ticks"], combined, retained["queue"], len(shot["content"]), manual)
+    check_video(work / "free.mp4")
+    assert rpc("tools/call", {"name": "inspect_input", "arguments": {}})["structuredContent"]["world"] == "unpaused"
+    send("CLEAR", ticks=0)
     print("PASS: video with native input and continuous server ticks, pause, cap and mutual exclusion.")
 
 
-def check_video(path, stop=None, minimum=0):
+def check_video(path, stop=None, minimum=0, first=False):
     meta = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
                                                "-of", "json", path]))
     stream, = meta["streams"]
@@ -145,9 +171,32 @@ def check_video(path, stop=None, minimum=0):
     if stop:
         from PIL import ImageChops, ImageStat
         pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-vf",
-            f"select=eq(n\\,{int(stream['nb_frames']) - 1})", "-frames:v", "1", "-pix_fmt", "rgb24",
+            f"select=eq(n\\,{0 if first else int(stream['nb_frames']) - 1})", "-frames:v", "1", "-pix_fmt", "rgb24",
             "-f", "rawvideo", "pipe:1"])
         last = Image.frombytes("RGB", (stream["width"], stream["height"]), pixels)
         with Image.open(stop) as image:
             diff = ImageChops.difference(last, image.convert("RGB").resize(last.size))
             assert max(ImageStat.Stat(diff).mean) < 12, path
+
+
+def cancel_video(work, log, block, submit, receive, client, play):
+    target = work / "cancelled.mp4"
+    target.write_bytes(b"previous")
+    offset = len(log.read_text())
+    request = submit("tools/call", {"name": "input_script", "arguments": block(
+        'BeginRecord("cancelled.mp4", 0)', "Key(w)", "Wait(500)")})
+    deadline = time.monotonic() + 10
+    while "AGENT_KEY 26 1" not in log.read_text()[offset:]:
+        if time.monotonic() > deadline:
+            raise TimeoutError("video did not start")
+        time.sleep(.05)
+    client.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                   "params": {"requestId": request}}) + "\n")
+    client.stdin.flush()
+    assert receive(request)["isError"]
+    play(block("Wait(1)"), 1, "after-video-cancel")
+    assert target.read_bytes() == b"previous"
+    play(block('BeginRecord("cancelled.mp4", 0)', "Wait(3)"), 3, "reused")
+    check_video(target, work / "reused.png")
+    assert not list(work.glob(".minecraft-agent-*.mp4"))
+    print("PASS: cancellation preserved existing file and allowed immediate path reuse.")

@@ -482,6 +482,12 @@ public final class Playback {
         recording.apply(queue.takeCaptureActions());
         // EndRecord may need to flush before the remaining zero-tick controls on this same boundary.
         if (boundary == null && active != null && active.executed >= active.maxTicks) boundary = "max_ticks";
+        // F8 after a newer END can run an older tail without a foreground request.
+        // Flush its recording when input runs out, then return to free play.
+        if (boundary == null && active == null && queue.isEmpty() && recording.inProgress()) {
+            queue.autoEndRecording();
+            recording.finish();
+        }
         if (boundary == null && recording.hasWork()) boundary = "capture";
         if (boundary != null) stop(mc, boundary);
     }
@@ -602,7 +608,7 @@ public final class Playback {
                         try (image) {
                             if (!request.result.isDone()) {
                                 var result = files.process(image, request.includeScreenshot);
-                                if (result.videoError() != null) request.captureError = result.videoError().toString();
+                                request.captureError = result.captureError();
                                 request.result.complete(new Observation(ticks, world, "world_changed", List.of(),
                                     events, result.png(), camera, report, inputScreen, request.output()));
                             }
@@ -676,12 +682,16 @@ public final class Playback {
                         }
                         queue.videoStarted();
                     }
-                    if (result.videoError() != null) {
-                        lastError = result.videoError().toString();
+                    if (result.captureError() != null) {
+                        lastError = result.captureError();
                         if (r != null) r.captureError = lastError;
-                        else LoggerFactory.getLogger("minecraft-agent").warn("Video recording failed: {}", lastError);
+                        else LoggerFactory.getLogger("minecraft-agent").warn("Recording failed: {}", lastError);
                         if (intermediate) {
-                            stop(mc, "pause");
+                            // A file error ends this call. Consume any deferred toggle here.
+                            boolean hotkey = hotkeyStop || resumeAfterCapture;
+                            hotkeyStop = resumeAfterCapture = false;
+                            recording.discard();
+                            stop(mc, hotkey && queue.pauseListeners().isEmpty() ? "hotkey" : "pause");
                             return;
                         }
                     }

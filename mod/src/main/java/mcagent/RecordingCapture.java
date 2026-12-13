@@ -82,7 +82,13 @@ final class RecordingCapture {
 
     private record FrameAction(Path screenshot, RecordingSheet sheet, long tick, boolean save) {}
 
-    record Result(byte[] png, IOException videoError, IOException screenshotError) {}
+    record Result(byte[] png, IOException videoError, IOException screenshotError) {
+        String captureError() {
+            String shot = screenshotError == null ? null : "screenshot failed: " + screenshotError;
+            if (videoError == null) return shot;
+            return shot == null ? videoError.toString() : shot + "; " + videoError;
+        }
+    }
 
     record Batch(List<FrameAction> actions, RecordingSheet continuing, long tick, VideoCapture video,
                  boolean starting, boolean ending, long timestamp) {
@@ -119,12 +125,9 @@ final class RecordingCapture {
                     try { continuing.save(); }
                     catch (IOException error) { failure.addSuppressed(error); }
                 }
-                if (starting && videoError != null) return new Result(null, videoError, failure);
-                if (videoError != null) throw new IOException(failure + "; " + videoError, failure);
-                throw failure;
             }
             if (returnImage && png == null) png = FrameFiles.encode(rgb, List.of());
-            return new Result(returnImage ? png : null, videoError, null);
+            return new Result(returnImage ? png : null, videoError, failure);
         }
     }
 }

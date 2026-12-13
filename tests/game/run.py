@@ -117,6 +117,9 @@ def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, t
     assert inspect()["world"] == "unpaused"
     if recording_only:
         exercise_recording(work, play, rpc, block, log)
+        if os.getenv("MINECRAFT_AGENT_TEST_VIDEO") == "1":
+            from recording import cancel_video
+            cancel_video(work, log, block, submit, receive, client, play)
         return
     if async_only:
         exercise_async_calls(work, log, play, rpc, block, inspect)
