@@ -436,13 +436,19 @@ fn play(args: &Value, call: &Mutex<Call>) -> Result<Value> {
     reader.get_mut().write_all(b"\n")?;
     let line = read_game_line(&mut reader)?;
     stop_result_from_line(&line, include_screenshot)
-        .map_err(|error| locate_key_error(&script, error))
+        .map_err(|error| explain_submission_error(&script, error))
 }
 
 // The mod validates every key before queue.submit. The existing wire error
 // identifies the key by name, which also identifies its source in this submission.
-fn locate_key_error(script: &Script, error: Box<dyn Error>) -> Box<dyn Error> {
+fn explain_submission_error(script: &Script, error: Box<dyn Error>) -> Box<dyn Error> {
     let message = error.to_string();
+    // An older mod folds expressions such as 1-1 during validation. It can reject
+    // the result before dispatch even when the interval was not a literal.
+    if message.contains(": BeginRecord interval must be a positive integer") {
+        return format!("{message}; for interval 0 update the Fabric mod to support input_video")
+            .into();
+    }
     if let Some((prefix, key)) = message.rsplit_once(": unknown keyboard key: ")
         && let Some((source, line)) = script.key_location(key)
         && prefix == format!("java.lang.IllegalArgumentException: line {line}")
@@ -672,7 +678,7 @@ mod tests {
         assert_eq!(wire["keys"]["no_such_key"], 4);
         assert_eq!(wire["runs"].as_array().unwrap().len(), 1);
         assert_eq!(wire["runs"][0]["source"], "Wait(1)");
-        let error = locate_key_error(
+        let error = explain_submission_error(
             &script,
             "java.lang.IllegalArgumentException: line 4: unknown keyboard key: no_such_key".into(),
         );
@@ -683,7 +689,7 @@ mod tests {
         );
         let unrelated = "java.io.IOException: cannot write path: unknown keyboard key: no_such_key";
         assert_eq!(
-            locate_key_error(&script, unrelated.into()).to_string(),
+            explain_submission_error(&script, unrelated.into()).to_string(),
             unrelated
         );
         std::fs::remove_file(&library).unwrap();
@@ -1186,6 +1192,13 @@ mod tests {
             check_game_support(&program, &hello).unwrap();
             hello["input_video"] = json!(false);
         }
+    }
+
+    #[test]
+    fn old_interval_diagnostic_explains_constant_expression_zero() {
+        let script = Script::parse("BEGIN\nBeginRecord(\"walk.mp4\", 1-1)\nEND").unwrap();
+        let error = explain_submission_error(&script, "java.lang.IllegalArgumentException: line 2: BeginRecord interval must be a positive integer within unsigned 64-bit range".into());
+        assert!(error.to_string().contains("input_video"));
     }
 
     #[test]
