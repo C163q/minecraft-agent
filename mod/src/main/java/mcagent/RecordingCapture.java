@@ -125,6 +125,8 @@ final class RecordingCapture {
                     try { continuing.save(); }
                     catch (IOException error) { failure.addSuppressed(error); }
                 }
+                // Keep the established screenshot-only error response when no video is involved.
+                if (video == null) throw failure;
             }
             if (returnImage && png == null) png = FrameFiles.encode(rgb, List.of());
             return new Result(returnImage ? png : null, videoError, failure);
