@@ -10,6 +10,6 @@
 
 ## 任务资料与本机文件
 
-- [调研记录](research/)按日期保存特定版本的观察、复现条件与证据。
-- 使用 Superpowers 时，对应任务的[设计规格](superpowers/specs/)和[实施计划](superpowers/plans/)分别存放。查找当前用法时使用上表中的参考文档。
+- 进行中的调研记录放在 `docs/research/`。使用 Superpowers 时，设计规格放在 `docs/superpowers/specs/`，实施计划放在 `docs/superpowers/plans/`。
+- 任务结束后，按[文档的生命周期](documentation.md#文档的生命周期)将阶段性文档移到本机的 `docs/archive/`，保留相对 `docs/` 的目录结构。归档目录由 Git 忽略，其他工作区可从 Git 历史查阅曾提交的版本。
 - `docs/local.md` 记录本机工具链、启动器和实例路径。`.tmp/` 存放需要跨重启保留的临时文件，例如测试实例、探针和日志。两者都由 Git 忽略。
