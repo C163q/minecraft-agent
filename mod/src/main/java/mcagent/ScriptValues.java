@@ -520,18 +520,19 @@ final class ScriptValues {
     }
 
     static long waitTicks(JsonElement value) {
-        return positiveTicks(value, "Wait duration");
+        return ticks(value, "Wait duration", false);
     }
 
-    static long positiveTicks(JsonElement value, String label) {
+    static long ticks(JsonElement value, String label, boolean allowZero) {
+        String requirement = label + " must be a " + (allowZero ? "nonnegative" : "positive") + " integer";
         BigInteger ticks;
         try {
             ticks = number(value).toBigIntegerExact();
         } catch (ArithmeticException | Failure error) {
-            throw new Failure(label + " must be a positive integer");
+            throw new Failure(requirement);
         }
-        if (ticks.signum() <= 0 || ticks.compareTo(MAX_WAIT) > 0)
-            throw new Failure(label + " must be a positive integer within unsigned 64-bit range");
+        if (ticks.signum() < (allowZero ? 0 : 1) || ticks.compareTo(MAX_WAIT) > 0)
+            throw new Failure(requirement + " within unsigned 64-bit range");
         return ticks.longValue();
     }
 

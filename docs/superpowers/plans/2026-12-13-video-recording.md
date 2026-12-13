@@ -1,6 +1,6 @@
 # 实时录制实施与验证
 
-当前状态为实施中，已完成 1/4 项。编码测试通过，接下来验证脚本边界、游戏采样和完整工具链。暂无技术阻塞。
+当前状态为实施中，已完成 2/4 项。编码、脚本边界测试通过，接下来验证游戏采样和完整工具链。暂无技术阻塞。
 
 按[实时视频录制规格](../specs/2026-12-13-video-recording-design.md)，使用 `superpowers:executing-plans` 或 `superpowers:subagent-driven-development` 分项执行。Rust MCP 处理握手和结果，Java 25 Fabric Mod 管理录制和后台 FFmpeg。目标实例为 Minecraft 26.3、Fabric Loader 0.20.1。
 
@@ -21,7 +21,7 @@
 - [x] 在 `tests/queue/VideoRecorderTest.java` 验证合成首尾帧、重复帧、慢消费者、缩放、进程启动失败、超时和目标文件保留。实现 `VideoRecorder` 的启动、非阻塞提交带纳秒时间戳的帧、封装和取消，分离 `VideoEncoder` 进程管理。用 `javac --release 25` 与 `java -Djava.awt.headless=true` 运行测试，用 ffprobe 核对输出宽高、帧数和时间。
 ### Task 2
 
-- [ ] 给 `src/bin/minecraft-mcp.rs` 和 `tests/queue/InputQueueTest.java` 加用例，验证零间隔、动态间隔、旧版本、错误返图和启动失败的源行。修改 `GameBridge.java`、`InputValues.java`、`InputQueue.java` 和 MCP，增加 `input_video`、零拍启动等待和失败恢复。运行 `cargo test --locked --offline` 和队列测试，确认 `Wait(0)` 仍报错。
+- [x] 给 `src/bin/minecraft-mcp.rs` 和 `tests/queue/InputQueueTest.java` 加用例，验证零间隔、动态间隔、旧版本、错误返图和启动失败的源行。修改 `GameBridge.java`、`InputValues.java`、`InputQueue.java` 和 MCP，增加 `input_video`、零拍启动等待和失败恢复。运行 `cargo test --locked --offline` 和队列测试，确认 `Wait(0)` 仍报错。
 ### Task 3
 
 - [ ] 在 `tests/game/recording.py` 与 `tests/game/run.py` 增加可选实机视频测试。把 `Playback.java`、`RecordingCapture.java`、`mixin/ClientLoop.java` 的启动、采样、停止与切换接入编码器，限制在途读回。用 `python3 tests/game/run.py "$PROFILE" --recording` 验证首尾、暂停、限拍、互斥、无返图和恢复。通过观察 Mod 核对服务端暂停次数与实际输入，检查 MCP 输出和解码画面。

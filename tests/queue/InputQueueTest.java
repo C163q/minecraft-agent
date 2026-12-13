@@ -457,6 +457,28 @@ public final class InputQueueTest {
                 (interval == null ? "" : ",\"interval\":" + interval) + "}"));
     }
 
+    void videoStartSuspendsControls() {
+        var result = new java.util.ArrayList<String>();
+        var begin = capture(27, "begin", "[\"lit\",\"video.mp4\"]", "[\"num\",\"0\"]");
+        long id = program(definition("nested", begin), call(3, "nested"), print(4, "[\"lit\",\"later\"]"));
+        equal("capture", controls(result));
+        equal(List.of(), result);
+        equal(List.of(beginRecording("/tmp/work/video.mp4", 0)), queue.takeCaptureActions());
+        var error = queue.videoStartFailed("missing encoder");
+        equal(27, error.line());
+        equal(id, error.block());
+        equal("nested", error.call_stack().getFirst().name());
+        equal(true, queue.isEmpty());
+        equal(false, queue.autoEndRecording());
+
+        program("", value(2, "let", "[\"var\",\"i\"]", "[\"num\",\"0\"]"),
+            capture(3, "begin", "[\"lit\",\"out.mp4\"]", "[\"var\",\"i\"]"), PAUSE);
+        equal("capture", controls());
+        queue.videoStarted();
+        equal("pause", controls());
+        equal(true, queue.autoEndRecording());
+    }
+
     void recordingEndYieldsForSaving() {
         program("", capture(2, "begin", "[\"lit\",\"one.png\"]", null), capture(3, "end", null, null),
             print(4, "[\"lit\",\"after\"]"));
@@ -517,7 +539,7 @@ public final class InputQueueTest {
 
     void validatesCaptureInUnusedFunctionBeforeAccepting() {
         for (String bad : List.of(capture(27, "shot", "[\"num\",\"3\"]", null),
-                capture(27, "begin", "[\"lit\",\"out.png\"]", "[\"num\",\"0\"]"),
+                capture(27, "begin", "[\"lit\",\"out.png\"]", "[\"num\",\"0.5\"]"),
                 capture(27, "begin", "[\"lit\",\"out.png\"]", "[\"num\",\"18446744073709551616\"]"),
                 capture(27, "begin", "[\"lit\",\"\"]", null))) {
             try {
@@ -1912,6 +1934,7 @@ public final class InputQueueTest {
     public static void main(String[] args) {
         new InputQueueTest().olderPauseTakesPrecedenceAfterRecordingWrite();
         new InputQueueTest().observedPauseSurvivesRecordingWriteWithoutExecutingAgain();
+        new InputQueueTest().videoStartSuspendsControls();
         new InputQueueTest().recordingEndYieldsForSaving();
         new InputQueueTest().recordingEndPreservesImmediatePauseAndNaturalEnd();
         new InputQueueTest().validatesCaptureInUnusedFunctionBeforeAccepting();

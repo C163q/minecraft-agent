@@ -109,6 +109,31 @@ fn check_game_support(program: &DispatchProgram, hello: &Value) -> Result<bool> 
         let location = run_location(run);
         return Err(format!("{location}: this input script requires an updated Fabric mod with input_recording and pause_queue").into());
     }
+    // Keep dynamic intervals and exact arithmetic on the game side. Do not round
+    // a small decimal to zero when negotiating support for a literal interval.
+    if hello["input_video"] != true
+        && let Some(run) = runs.clone().find(|run| {
+            run.record_op == Some("begin")
+                && run.values.as_ref().is_some_and(|v| {
+                    let n = &v["interval"];
+                    n[0] == "num"
+                        && n[1].as_str().is_some_and(|number| {
+                            number
+                                .split(['e', 'E'])
+                                .next()
+                                .unwrap()
+                                .bytes()
+                                .all(|b| matches!(b, b'0' | b'.'))
+                        })
+                })
+        })
+    {
+        return Err(format!(
+            "{}: video recording requires an updated Fabric mod with input_video",
+            run_location(run)
+        )
+        .into());
+    }
     if (hello["input_async"] != true || hello["pause_queue"] != true)
         && let Some(run) = runs.clone().find(|run| {
             matches!(run.control, Some(FunctionControl::AsyncCall(_)))
@@ -439,7 +464,9 @@ fn stop_result_from_line(line: &str, include_screenshot: bool) -> Result<Value> 
     let ticks: u64 = serde_json::from_str(field("ticks").ok_or("missing stop tick count")?)?;
     let world: String = serde_json::from_str(field("world").ok_or("missing stop world state")?)?;
     let mut status = json!({"ticks":ticks,"world":world});
-    let image = if include_screenshot && !reply.contains_key("capture_error") {
+    let image = if include_screenshot
+        && (reply.contains_key("png") || !reply.contains_key("capture_error"))
+    {
         let data: String = serde_json::from_str(field("png").ok_or("missing stop image")?)?;
         let camera = serde_json::from_str(field("camera").unwrap_or("null"))?;
         Some(hints::image_content(&data, &camera, &mut status)?)
@@ -1140,6 +1167,38 @@ mod tests {
             runs[1]["flow"],
             json!({"op":"while","expr":["lit",false],"body":[]})
         );
+    }
+
+    #[test]
+    fn video_requires_new_mod_only_for_literal_zero() {
+        let mut hello = json!({"input_recording":true,"pause_queue":true,"input_values":true,"input_events":true});
+        for interval in ["0", "0.00", "0e2", "1", "1e-400", "$i"] {
+            let script = Script::parse(&format!(
+                "BEGIN\nLET $i = 0\nBeginRecord(\"v.mp4\", {interval})\nEND"
+            ))
+            .unwrap();
+            let program = script.compile(Default::default());
+            assert_eq!(
+                check_game_support(&program, &hello).is_err(),
+                interval.starts_with('0')
+            );
+            hello["input_video"] = json!(true);
+            check_game_support(&program, &hello).unwrap();
+            hello["input_video"] = json!(false);
+        }
+    }
+
+    #[test]
+    fn video_error_keeps_valid_stop_image() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let reply = json!({"world":"paused","ticks":1,"capture_error":"failed",
+            "png":base64_simd::STANDARD.encode_to_string(png.get_ref())});
+        let result = stop_result(&reply, true).unwrap();
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["content"][1]["type"], "image");
     }
 
     #[test]

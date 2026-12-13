@@ -454,6 +454,18 @@ final class InputQueue {
     private List<Origin> pauseListeners = List.of();
     private final List<CaptureAction> captureActions = new ArrayList<>();
     private boolean recordingActive;
+    private record VideoStart(Frame frame, Run run) {}
+    private VideoStart videoStart;
+
+    void videoStarted() { videoStart = null; }
+
+    ValueFailure videoStartFailed(String message) {
+        var start = Objects.requireNonNull(videoStart);
+        videoStart = null;
+        recordingActive = false;
+        suspendedBoundary = null;
+        return fail(start.frame, start.run, new IllegalArgumentException(message));
+    }
     private Boundary suspendedBoundary;
 
     // Use the first handler block ID to identify all handlers of one observed notification.
@@ -618,6 +630,7 @@ final class InputQueue {
         listeners.clear();
         pending.clear();
         captureActions.clear();
+        videoStart = null;
         recordingActive = false;
         suspendedBoundary = null;
         pauseListeners = List.of();
@@ -850,7 +863,7 @@ final class InputQueue {
                         return;
                     }
                 } else if (run.clearListeners) listeners.clear();
-                else if (run.capture != null) capture(frame, run.capture, boundary);
+                else if (run.capture != null) capture(frame, run, boundary);
                 else if (run.pause) {
                     boundary.pause(block);
                     if (frame.head() == null && block.frames.size() == 1 && !block.asyncRoot()) expireListeners(frame);
@@ -866,7 +879,8 @@ final class InputQueue {
         }
     }
 
-    private void capture(Frame frame, Capture capture, Boundary boundary) {
+    private void capture(Frame frame, Run run, Boundary boundary) {
+        var capture = run.capture;
         var submission = frame.block.submission;
         switch (capture.kind) {
             case SHOT -> {
@@ -878,6 +892,11 @@ final class InputQueue {
                 var path = capture.operands.path(frame.scope);
                 long interval = capture.operands.interval(frame.scope);
                 recordingActive = true;
+                if (interval == 0) {
+                    videoStart = new VideoStart(frame, run);
+                    boundary.work.addFirst(frame.block);
+                    boundary.capture = true;
+                }
                 submission.recordingEndedAtStop = false;
                 captureActions.add(new CaptureAction(CaptureKind.BEGIN, path, interval));
             }

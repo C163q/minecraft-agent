@@ -102,7 +102,7 @@ record InputValues(String op, JsonElement target, JsonElement expr, String bindi
         }
 
         private static long intervalTicks(JsonElement value) {
-            return ScriptValues.positiveTicks(value, "BeginRecord interval");
+            return ScriptValues.ticks(value, "BeginRecord interval", true);
         }
     }
 
