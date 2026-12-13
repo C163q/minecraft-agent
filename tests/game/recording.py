@@ -1,12 +1,15 @@
 """Check recorded PNGs and tool return boundaries using the production MCP."""
 import json
+import os
+import re
+import subprocess
 import time
 from PIL import Image
 
 from pause_binding import observer_input
 
 
-def exercise_recording(work, play, rpc, block):
+def exercise_recording(work, play, rpc, block, log):
     def send(*lines, ticks, screenshot=False, **options):
         return play(dict(block(*lines), include_screenshot=screenshot, **options),
                     ticks, "recording-stopped", timeout=120)
@@ -75,3 +78,76 @@ def exercise_recording(work, play, rpc, block):
     assert size("manual.png")
     send("CLEAR", ticks=0)
     print("PASS: tick recording, file-only capture, capped playback, nested start and string paths.")
+
+    mode = os.getenv("MINECRAFT_AGENT_TEST_VIDEO")
+    if not mode:
+        return
+    send("IF (false)", "BEGIN", 'BeginRecord("skipped.mp4", 0)', "END", ticks=0)
+    assert not (work / "skipped.mp4").exists()
+    if mode == "missing":
+        send("PAUSE", "Wait(20)", ticks=0)
+        bad = rejected("Key(w)", 'BeginRecord("bad.mp4", 0)', 'Print("wrong")', ticks=1)
+        assert bad["pause_reason"] == "error" and bad["script_error"]["line"] == 3, bad
+        assert "FFmpeg" in bad["script_error"]["message"] and "stdout" not in bad, bad
+        state = rpc("tools/call", {"name": "inspect_input", "arguments": {}})["structuredContent"]
+        assert state["held"]["keys"].get("w") and state["queue"]["total"] == 1, state
+        send("CLEAR", "Wait(1)", ticks=1)
+        combined = rejected('ScreenShot("no-folder/test.png")', 'BeginRecord("bad.mp4", 0)',
+                            'Print("wrong")', ticks=0)
+        assert combined["script_error"]["line"] == 3 and "capture_error" in combined, combined
+        print("PASS: FFmpeg checked at execution only, old input preserved.")
+        return
+    offset = len(log.read_text())
+    marker = work / "measure-world"
+    marker.touch()
+    try:
+        result = send('BeginRecord("walk.mp4", 0)', "KeyPress(w)", "Wait(20)", "KeyRelease(w)",
+                      ticks=22, screenshot=True)
+    finally:
+        marker.unlink()
+    assert result["pause_reason"] == "end"
+    native = log.read_text()[offset:]
+    measured = re.findall(r"AGENT_WORLD (true|false) (\d+)", native)
+    running = [i for i, (paused, _) in enumerate(measured) if paused == "false"]
+    assert len(running) > 5 and running[-1]-running[0]+1 == len(running), measured
+    assert re.findall(r"AGENT_KEY 26 ([01])", native) == ["1", "0"], native
+    check_video(work / "walk.mp4", work / "recording-stopped.png", 0.6)
+    send('LET $i = 0', 'BeginRecord("one.mp4", $i)', 'EndRecord', 'Print("saved")', ticks=0)
+    check_video(work / "one.mp4")
+    send('BeginRecord("short.mp4", 0)', "Wait(9)", "EndRecord", max_ticks=2, ticks=2)
+    check_video(work / "short.mp4")
+    send('BeginRecord("resume.mp4", 0)', "Wait(10) PAUSE", ticks=10)
+    check_video(work / "resume.mp4")
+    bad = rejected('BeginRecord("duplicate.mp4", 0)', 'BeginRecord("wrong.png")', ticks=0)
+    assert bad["script_error"]["line"] == 3 and not (work / "wrong.png").exists(), bad
+    check_video(work / "duplicate.mp4")
+    result = send('BeginRecord("hotkey.mp4", 0)', "Key(f8)", "Wait(1)", ticks=1)
+    assert result["pause_reason"] == "hotkey", result
+    check_video(work / "hotkey.mp4")
+    (work / "directory.mp4").mkdir()
+    failure = rpc("tools/call", {"name": "input_script", "arguments": block(
+        "CLEAR", 'BeginRecord("directory.mp4", 0)', "Wait(2)", "EndRecord", 'Print("later")')})
+    status = json.loads(failure["content"][0]["text"])
+    assert failure.get("isError") and failure["content"][1]["type"] == "image", status
+    assert status["pause_reason"] == "pause" and status["ticks"] == 2 and "capture_error" in status, status
+    assert "stdout" not in status and (work / "directory.mp4").is_dir()
+    assert not list(work.glob(".minecraft-agent-*.mp4"))
+    send("CLEAR", ticks=0)
+    print("PASS: video with native input and continuous server ticks, pause, cap and mutual exclusion.")
+
+
+def check_video(path, stop=None, minimum=0):
+    meta = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_streams",
+                                               "-of", "json", path]))
+    stream, = meta["streams"]
+    assert stream["codec_name"] == "h264" and stream["avg_frame_rate"] == "30/1", stream
+    assert float(stream["duration"]) >= minimum and int(stream["nb_frames"]) > 0
+    if stop:
+        from PIL import ImageChops, ImageStat
+        pixels = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-vf",
+            f"select=eq(n\\,{int(stream['nb_frames']) - 1})", "-frames:v", "1", "-pix_fmt", "rgb24",
+            "-f", "rawvideo", "pipe:1"])
+        last = Image.frombytes("RGB", (stream["width"], stream["height"]), pixels)
+        with Image.open(stop) as image:
+            diff = ImageChops.difference(last, image.convert("RGB").resize(last.size))
+            assert max(ImageStat.Stat(diff).mean) < 12, path

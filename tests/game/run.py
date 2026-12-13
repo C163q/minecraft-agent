@@ -116,7 +116,7 @@ def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, t
     wait_ready("ready")
     assert inspect()["world"] == "unpaused"
     if recording_only:
-        exercise_recording(work, play, rpc, block)
+        exercise_recording(work, play, rpc, block, log)
         return
     if async_only:
         exercise_async_calls(work, log, play, rpc, block, inspect)
@@ -256,7 +256,7 @@ def exercise(client, work, log, codex_env, wait_ready, transitions_only=False, t
     assert not has_pause_icon(work / "resumed.png"), "pause indicator persisted after resuming"
     from functions import exercise_functions
     exercise_functions(work, log, play, rpc, block, inspect)
-    exercise_recording(work, play, rpc, block)
+    exercise_recording(work, play, rpc, block, log)
     exercise_async_calls(work, log, play, rpc, block, inspect)
     from imports import exercise_imports
     exercise_imports(work, play, rpc, block, inspect)
@@ -300,12 +300,14 @@ def main():
                         root / "tests/mouse/MovementTest.java"], check=True)
         subprocess.run(["java", "-cp", classes, "mcagent.MovementTest"], check=True)
         queue_cp = os.pathsep.join([str(mods / "minecraft-agent.jar"), cp])
+        checks = ["InputQueueTest", "ScriptValuesTest", "RecordingSheetTest"]
+        if os.getenv("MINECRAFT_AGENT_TEST_VIDEO") == "1":
+            checks.append("VideoRecorderTest")
         subprocess.run(["javac", "--release", "25", "-proc:none", "-cp", queue_cp, "-d", classes,
-                        root / "tests/queue/InputQueueTest.java", root / "tests/queue/ScriptValuesTest.java",
-                        root / "tests/queue/RecordingSheetTest.java"], check=True)
-        for test in ("mcagent.InputQueueTest", "mcagent.ScriptValuesTest", "mcagent.RecordingSheetTest"):
+                        *(root / f"tests/queue/{name}.java" for name in checks)], check=True)
+        for name in checks:
             subprocess.run(["java", "-Djava.awt.headless=true", "-cp", os.pathsep.join([str(classes), queue_cp]),
-                            test], cwd=work, check=True)
+                            f"mcagent.{name}"], cwd=work, check=True)
     subprocess.run(["cargo", "build", "--offline", "--bin", "minecraft-mcp"], cwd=root, check=True)
     (work / "options.txt").write_text("onboardAccessibility:false\npauseOnLostFocus:false\nrenderDistance:4\nsimulationDistance:5\n")
     if transitions_only:
@@ -319,6 +321,8 @@ def main():
     log = work / "console.log"
     with tempfile.TemporaryDirectory() as socket_dir, log.open("w") as out:
         env = dict(os.environ, MINECRAFT_AGENT_SOCKET=f"{socket_dir}/game.sock")
+        if os.getenv("MINECRAFT_AGENT_TEST_VIDEO") == "missing":
+            env["MINECRAFT_AGENT_FFMPEG"] = str(work / "missing-ffmpeg")
         game = subprocess.Popen(java, cwd=work, env=env, stdout=out, stderr=subprocess.STDOUT)
         try:
             def wait_ready(marker):

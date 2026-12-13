@@ -61,6 +61,7 @@ abstract class ClientLoop {
         target = "Lnet/minecraft/client/renderer/GameRenderer;render()V", shift = At.Shift.AFTER))
     private void inspectRenderedFrame(boolean tick, CallbackInfo ci) {
         var mc = (Minecraft)(Object)this;
+        Playback.INSTANCE.sampleVideo(mc);
         Playback.INSTANCE.afterWorldTransitionRender(mc);
         GameInspection.afterRender(mc);
         if (!tick) GameBridge.sampleHandshake(mc);

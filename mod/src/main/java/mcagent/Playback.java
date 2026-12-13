@@ -87,7 +87,6 @@ public final class Playback {
         JsonElement returnValue;
         ScriptError error;
         String captureError;
-        RecordingCapture.Batch transitionCapture;
 
         void print(String line) {
             if (line.length() > ScriptValues.MAX_OUTPUT_CHARS - stdout.length())
@@ -200,6 +199,7 @@ public final class Playback {
         if (wait.abandoned()) {
             reset(mc, "input request ended");
         } else if (wait.deliveryConfirmed()) {
+            recording.discard();
             active = null;
             transition = null;
             if (!freeze) pauseReason = null;
@@ -250,6 +250,7 @@ public final class Playback {
             reason += "; recording ended without a confirmed final frame";
             if (old == null) LoggerFactory.getLogger("minecraft-agent").warn("{}", reason);
         }
+        recording.discard();
         clearInput(mc);
         pauseReason = null;
         if (old != null) old.result.completeExceptionally(new IllegalStateException(reason));
@@ -262,7 +263,6 @@ public final class Playback {
         freeze = pauseConfirmed = endInNativeMenu = false;
         lastError = null;
         pauseListeners = List.of();
-        recording.discard();
         renderReady = capturing = false;
         captureGeneration++;
         fence.set(null);
@@ -295,7 +295,7 @@ public final class Playback {
         request.executed++;
         recording.advance();
         recording.finish();
-        request.transitionCapture = recording.detach();
+        // Keep sampling through loading. Detach at the destination frame, before GPU readback.
         pauseReason = "world_changed";
         toggles.clearForWorldChange();
         clearInput(mc);
@@ -387,8 +387,16 @@ public final class Playback {
         if ((entered & CONTACT_Z) != 0) observe(mc, "CollideZ");
     }
 
+    public void sampleVideo(Minecraft mc) {
+        var video = recording.runningVideo();
+        if (video != null && (running || (transition != null && !transition.observed)))
+            video.render(mc);
+    }
+
     public boolean beforeTick(Minecraft mc) {
         checkContext(mc);
+        var video = recording.runningVideo();
+        if (running && video != null && video.failure() != null) stop(mc, "pause");
         if (running && queue.hasObserved()) resolveControls(mc);
         if (frozen() && !mc.isPaused()) return false; // Suppress catch-up ticks in the stopping frame.
         if (mc.isPaused() && !mc.gui.isPausing()) return true;
@@ -480,6 +488,7 @@ public final class Playback {
 
     private void stopWithError(Minecraft mc, InputQueue.ValueFailure failure) {
         lastError = failure.getMessage();
+        if (active == null) LoggerFactory.getLogger("minecraft-agent").warn("Manual playback failed: {}", lastError);
         if (active != null) {
             var stack = failure.call_stack();
             active.error = new ScriptError(lastError, failure.block(), failure.file(), failure.line(),
@@ -568,7 +577,7 @@ public final class Playback {
         var events = request.events.seal();
         var report = new Transition(wait.direction, status, true);
         String inputScreen = GameInspection.screenName(mc);
-        var files = request.transitionCapture;
+        var files = recording.detach();
         if (!request.includeScreenshot && files.empty()) {
             request.result.complete(new Observation(request.executed, world, "world_changed", List.of(), events,
                 null, null, report, inputScreen, request.output()));
@@ -592,9 +601,10 @@ public final class Playback {
                     CompletableFuture.runAsync(() -> {
                         try (image) {
                             if (!request.result.isDone()) {
-                                byte[] png = files.process(image, request.includeScreenshot);
+                                var result = files.process(image, request.includeScreenshot);
+                                if (result.videoError() != null) request.captureError = result.videoError().toString();
                                 request.result.complete(new Observation(ticks, world, "world_changed", List.of(),
-                                    events, png, camera, report, inputScreen, request.output()));
+                                    events, result.png(), camera, report, inputScreen, request.output()));
                             }
                         } catch (IOException | RuntimeException failure) {
                             failed.accept(failure);
@@ -648,17 +658,40 @@ public final class Playback {
                     } catch (IOException error) {
                         throw new UncheckedIOException(error);
                     }
-                }).whenComplete((png, failure) -> mc.execute(() -> {
+                }).whenComplete((result, failure) -> mc.execute(() -> {
                     if (captureGeneration != generation) return;
                     capturing = false;
-                    if (failure != null) captureFailed(mc, world, events, failure);
-                    else if (intermediate) {
+                    if (failure != null) {
+                        captureFailed(mc, world, events, failure);
+                        return;
+                    }
+                    recording.completed(files);
+                    if (files.starting()) {
+                        if (result.videoError() != null) {
+                            if (r != null && result.screenshotError() != null)
+                                r.captureError = "screenshot failed: " + result.screenshotError();
+                            recording.discard();
+                            stopWithError(mc, queue.videoStartFailed(result.videoError().getMessage()));
+                            return;
+                        }
+                        queue.videoStarted();
+                    }
+                    if (result.videoError() != null) {
+                        lastError = result.videoError().toString();
+                        if (r != null) r.captureError = lastError;
+                        else LoggerFactory.getLogger("minecraft-agent").warn("Video recording failed: {}", lastError);
+                        if (intermediate) {
+                            stop(mc, "pause");
+                            return;
+                        }
+                    }
+                    if (intermediate) {
                         if (resumeAfterCapture) {
                             resumeAfterCapture = false;
                             stop(mc, "hotkey");
                         }
                         else resume(mc);
-                    } else completeStop(mc, r, world, reason, events, returnImage ? png : null, camera);
+                    } else completeStop(mc, r, world, reason, events, result.png(), camera);
                 }));
             });
         } catch (RuntimeException error) {
@@ -668,14 +701,19 @@ public final class Playback {
 
     private void captureFailed(Minecraft mc, String world, EventJournal.Report events, Throwable failure) {
         var request = active;
+        capturing = resumeAfterCapture = hotkeyStop = false;
+        if (recording.startingVideo()) {
+            recording.discard();
+            stopWithError(mc, queue.videoStartFailed("failed to capture first video frame: " + failure));
+            return;
+        }
         queue.autoEndRecording();
         recording.discard();
-        capturing = resumeAfterCapture = hotkeyStop = false;
         if ("capture".equals(pauseReason)) pauseReason = "pause";
         String message = "screenshot failed: " + failure;
         lastError = lastError == null ? message : lastError + "; " + message;
         if (request != null) {
-            request.captureError = message;
+            request.captureError = request.captureError == null ? message : request.captureError + "; " + message;
             completeStop(mc, request, world, pauseReason, events == null ? request.events.seal() : events, null, null);
         } else {
             LoggerFactory.getLogger("minecraft-agent").warn("Frame capture failed", failure);

@@ -1,6 +1,6 @@
 # 实时录制实施与验证
 
-当前状态为实施中，已完成 2/4 项。编码、脚本边界测试通过，接下来验证游戏采样和完整工具链。暂无技术阻塞。
+当前状态为实施中，已完成 3/4 项。编码、脚本边界、独立实机视频与缺少依赖专项通过，正在验证完整工具链。暂无技术阻塞。
 
 按[实时视频录制规格](../specs/2026-12-13-video-recording-design.md)，使用 `superpowers:executing-plans` 或 `superpowers:subagent-driven-development` 分项执行。Rust MCP 处理握手和结果，Java 25 Fabric Mod 管理录制和后台 FFmpeg。目标实例为 Minecraft 26.3、Fabric Loader 0.20.1。
 
@@ -24,7 +24,7 @@
 - [x] 给 `src/bin/minecraft-mcp.rs` 和 `tests/queue/InputQueueTest.java` 加用例，验证零间隔、动态间隔、旧版本、错误返图和启动失败的源行。修改 `GameBridge.java`、`InputValues.java`、`InputQueue.java` 和 MCP，增加 `input_video`、零拍启动等待和失败恢复。运行 `cargo test --locked --offline` 和队列测试，确认 `Wait(0)` 仍报错。
 ### Task 3
 
-- [ ] 在 `tests/game/recording.py` 与 `tests/game/run.py` 增加可选实机视频测试。把 `Playback.java`、`RecordingCapture.java`、`mixin/ClientLoop.java` 的启动、采样、停止与切换接入编码器，限制在途读回。用 `python3 tests/game/run.py "$PROFILE" --recording` 验证首尾、暂停、限拍、互斥、无返图和恢复。通过观察 Mod 核对服务端暂停次数与实际输入，检查 MCP 输出和解码画面。
+- [x] 在 `tests/game/recording.py` 与 `tests/game/run.py` 增加可选实机视频测试。把 `Playback.java`、`RecordingCapture.java`、`mixin/ClientLoop.java` 的启动、采样、停止与切换接入编码器，限制在途读回。用 `python3 tests/game/run.py "$PROFILE" --recording` 验证首尾、暂停、限拍、互斥、无返图和恢复。通过观察 Mod 核对服务端暂停次数与实际输入，检查 MCP 输出和解码画面。
 ### Task 4
 
 - [ ] 在 `tests/game/world_transitions.py` 对照切换后的画面。用缺失依赖和可用 FFmpeg 分别运行专项，运行完整实机套件、Rust 测试、格式及 Clippy 检查。同步 `README.md`、`docs/input-script/timing.md` 和开发文档，按规范归档任务文档，核对本地链接并合并。
